@@ -282,6 +282,65 @@ async function runTests() {
     assert.equal(retryAfterSec, 15, 'Should respect Retry-After header of 15 seconds');
   });
 
+  console.log('\n--- Suite 3: Jailed IPs Unwrapping & Threat Metric Calculations ---');
+
+  await test('fetchJailedIps unwraps direct array', async () => {
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify([{ ip: '198.51.100.40', ttl: 600 }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    const result = await fetchJailedIps();
+    assert.equal(Array.isArray(result), true);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].ip, '198.51.100.40');
+    assert.equal(result[0].ttl, 600);
+  });
+
+  await test('fetchJailedIps unwraps { jailedIps: [...] } envelope', async () => {
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ success: true, jailedIps: [{ ip: '198.51.100.40', ttl: 590 }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    const result = await fetchJailedIps();
+    assert.equal(Array.isArray(result), true);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].ip, '198.51.100.40');
+  });
+
+  await test('fetchJailedIps unwraps { data: [...] } and { bans: [...] } envelopes', async () => {
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ success: true, data: [{ clientIp: '198.51.100.40', ttlRemaining: 550 }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    const dataRes = await fetchJailedIps();
+    assert.equal(Array.isArray(dataRes), true);
+    assert.equal(dataRes.length, 1);
+    assert.equal(dataRes[0].clientIp, '198.51.100.40');
+
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ bans: [{ ip: '198.51.100.40', ttl: 500 }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    const bansRes = await fetchJailedIps();
+    assert.equal(Array.isArray(bansRes), true);
+    assert.equal(bansRes.length, 1);
+  });
+
+  await test('fetchJailedIps returns empty array on non-array / unexpected response', async () => {
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ success: true, unknownKey: 'error' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    const result = await fetchJailedIps();
+    assert.equal(Array.isArray(result), true);
+    assert.equal(result.length, 0);
+  });
+
   console.log(`\n==================================================`);
   console.log(`Results: ${passed} passed, ${failed} failed`);
   console.log(`==================================================\n`);

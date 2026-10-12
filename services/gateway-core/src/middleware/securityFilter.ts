@@ -56,7 +56,7 @@ export const securityFilter = async (req: Request, res: Response, next: NextFunc
       }
 
       if (matchedThreat) {
-        const headerKey = req.headers['x-aegis-api-key'];
+        const headerKey = (req.headers['x-aegis-api-key'] || req.headers['x-api-key']) as string | undefined;
         let finalProjectId = (req as any).projectId || 'aegis_default_project';
         let slackWebhookUrl = (req as any).slackWebhookUrl || '';
         let discordWebhookUrl = (req as any).discordWebhookUrl || '';

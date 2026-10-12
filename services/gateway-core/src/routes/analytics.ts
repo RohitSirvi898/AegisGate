@@ -38,13 +38,31 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
       .limit(50);
 
     const totalBlocks = await ThreatLogModel.countDocuments({ projectId });
-    const criticalCount = await ThreatLogModel.countDocuments({ projectId, severity: 'CRITICAL' });
-    const highCount = await ThreatLogModel.countDocuments({ projectId, severity: 'HIGH' });
+    const criticalCount = await ThreatLogModel.countDocuments({
+      projectId,
+      severity: { $in: ['CRITICAL', 'HIGH', 'critical', 'high'] }
+    });
+    const highCount = await ThreatLogModel.countDocuments({
+      projectId,
+      severity: { $in: ['HIGH', 'high'] }
+    });
+    const tripwireBlocks = await ThreatLogModel.countDocuments({
+      projectId,
+      $or: [
+        { attackVector: /sql|xss|traversal|tripwire/i },
+        { summary: /sql|xss|traversal|tripwire/i },
+        { category: /injection|xss|traversal/i },
+        { rule: /sql|xss|traversal|tripwire/i },
+        { action: 'block' }
+      ]
+    });
 
     return res.status(200).json({
       totalBlocks,
       criticalCount,
       highCount,
+      tripwireCount: tripwireBlocks,
+      tripwireBlocks,
       logs
     });
   } catch (error: any) {
@@ -58,7 +76,7 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
 
 analyticsRouter.post('/telemetry', async (req: Request, res: Response) => {
   try {
-    const apiKeyHeader = req.headers['x-aegis-api-key'];
+    const apiKeyHeader = (req.headers['x-aegis-api-key'] || req.headers['x-api-key']) as string | undefined;
     if (!apiKeyHeader || typeof apiKeyHeader !== 'string') {
       return res.status(401).json({
         error: 'Unauthorized',

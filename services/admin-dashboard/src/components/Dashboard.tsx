@@ -49,15 +49,11 @@ interface PrototypeEvent {
   contentType: string;
   ip: string;
   attackType: string;
+  action?: string;
+  blockedReason?: string;
 }
 
-interface PrototypeJailItem {
-  ip: string;
-  timeRemaining: string;
-  pct: number;
-  trigger: string;
-  lastRequest: string;
-}
+
 
 type TimeWindow = '15m' | '1h' | '24h' | '7d';
 
@@ -94,14 +90,7 @@ const MOCK_CIRCUIT_BREAKERS: CircuitBreakerRecord[] = [
   { origin: 'api.internal/inventory', state: 'HALF_OPEN', inFlight: 0, consecutiveFailures: 5, lastStateChange: Date.now() }
 ];
 
-const MOCK_JAILED_IPS: PrototypeJailItem[] = [
-  { ip: '198.51.100.42', timeRemaining: '8m 05s', pct: 80, trigger: 'Rate limit', lastRequest: 'POST /oauth/token' },
-  { ip: '203.0.113.19', timeRemaining: '3m 30s', pct: 35, trigger: 'Rate limit', lastRequest: 'GET /api/v1/invoices' },
-  { ip: '91.198.174.3', timeRemaining: '6m 40s', pct: 65, trigger: 'Signature rule', lastRequest: 'POST /api/v1/auth/login' },
-  { ip: '185.220.101.9', timeRemaining: '1m 12s', pct: 12, trigger: 'Rate limit', lastRequest: 'GET /api/v1/customers' },
-  { ip: '45.227.254.40', timeRemaining: '9m 10s', pct: 92, trigger: 'Signature rule', lastRequest: 'GET /api/v1/files/download' },
-  { ip: '192.0.2.88', timeRemaining: '5m 25s', pct: 54, trigger: 'Rate limit', lastRequest: 'POST /api/v1/search' }
-];
+
 
 // Helper to format mock timestamps relative to now
 const nowMs = Date.now();
@@ -225,11 +214,12 @@ const MOCK_THREATS: PrototypeEvent[] = [
 
 const mapThreatRecordToPrototypeEvent = (t: ThreatRecord, idx: number): PrototypeEvent => {
   const timePart = t.timestamp ? t.timestamp.split('T')[1]?.slice(0, 8) || '13:00:00' : '13:00:00';
+  const sevRaw = (t.severity || '').toLowerCase();
   const sev =
-    t.severity === 'CRITICAL' ? 'Critical' :
-    t.severity === 'HIGH' ? 'High' :
-    t.severity === 'MEDIUM' ? 'Medium' :
-    t.severity === 'LOW' ? 'Low' : 'Medium';
+    sevRaw === 'critical' ? 'Critical' :
+    sevRaw === 'high' ? 'High' :
+    sevRaw === 'medium' ? 'Medium' :
+    sevRaw === 'low' ? 'Low' : 'High';
   return {
     severity: sev,
     code: t._id ? 'EV-' + t._id.slice(-5) : `EV-1049${idx}`,
@@ -242,7 +232,9 @@ const mapThreatRecordToPrototypeEvent = (t: ThreatRecord, idx: number): Prototyp
     userAgent: 'curl/8.4.0',
     contentType: 'application/json',
     ip: t.clientIp || '192.168.1.1',
-    attackType: t.attackVector || 'Security violation'
+    attackType: t.attackVector || 'Security violation',
+    action: 'block',
+    blockedReason: t.summary || t.attackVector || 'Tripwire rule violation'
   };
 };
 
@@ -267,15 +259,16 @@ export default function Dashboard() {
   const [sampleBannerVisible, setSampleBannerVisible] = useState(true);
   const projectMenuRef = useRef<HTMLDivElement>(null);
 
+  const selectedProject = { id: activeProjectId };
   const {
     threats,
     stats,
     circuitBreakers,
-    jailedList,
-    setJailedList,
+    jailedIps,
+    setJailedIps,
     connectionStatus,
     refetch
-  } = useThreatTelemetry(activeProjectId, token);
+  } = useThreatTelemetry(selectedProject?.id, token);
 
   const [expandedIps, setExpandedIps] = useState<Record<string, boolean>>({});
   const [unbanModalIp, setUnbanModalIp] = useState<string | null>(null);
@@ -384,7 +377,7 @@ export default function Dashboard() {
       // Allow optimistic UI update
     }
 
-    setJailedList((prev) => prev.filter((item) => item.ip !== ip));
+    setJailedIps((prev) => (Array.isArray(prev) ? prev.filter((item) => item.ip !== ip) : []));
     showToast('IP unbanned');
   };
 
@@ -397,7 +390,6 @@ export default function Dashboard() {
     showToast('Telemetry flushed');
   };
 
-  const displayJailedList: PrototypeJailItem[] = token ? jailedList : (jailedList.length > 0 ? jailedList : MOCK_JAILED_IPS);
   const displayCircuitBreakers: CircuitBreakerRecord[] = token ? circuitBreakers : (circuitBreakers.length > 0 ? circuitBreakers : MOCK_CIRCUIT_BREAKERS);
 
   const displayThreats: PrototypeEvent[] = token
@@ -426,18 +418,31 @@ export default function Dashboard() {
       ? filteredThreats[selectedThreatIndex]
       : null;
 
+  const telemetryEvents = displayThreats;
+
+  // 1. Critical & High Threats:
+  const criticalThreatCount = threats.filter((t) => {
+    const sev = (t.severity || '').toLowerCase();
+    return sev === 'critical' || sev === 'high';
+  }).length || (stats?.criticalCount ? stats.criticalCount + (stats?.highCount || 0) : (token ? 0 : MOCK_METRICS.criticalCount));
+
+  // 2. Tripwire Signature Blocks:
+  const tripwireBlockCount = threats.filter((t) => {
+    const vector = (t.attackVector || t.attackType || t.summary || t.rule || '').toLowerCase();
+    const action = (t.action || '').toLowerCase();
+    return (
+      vector.includes('sql') ||
+      vector.includes('xss') ||
+      vector.includes('traversal') ||
+      vector.includes('tripwire') ||
+      action.includes('block')
+    );
+  }).length || (stats?.tripwireCount || (token ? 0 : MOCK_METRICS.tripwireCount));
+
   // Stats KPIs calculation
   const totalBlockedCount = token
-    ? (stats?.totalBlocks ?? 0)
-    : (stats?.totalBlocks || displayThreats.length || MOCK_METRICS.totalBlocks);
-
-  const criticalThreatCount = token
-    ? (stats?.criticalCount ?? 0)
-    : (stats?.criticalCount || displayThreats.filter((m) => m.severity.toLowerCase() === 'critical').length || MOCK_METRICS.criticalCount);
-
-  const tripwireCount = token
-    ? (displayThreats.filter((m) => m.rule.includes('blocked') || m.rule.includes('sqli') || m.rule.includes('traversal')).length)
-    : (displayThreats.filter((m) => m.rule.includes('blocked') || m.rule.includes('sqli') || m.rule.includes('traversal')).length || MOCK_METRICS.tripwireCount);
+    ? (threats.length || stats?.totalBlocks || telemetryEvents.length || 0)
+    : (threats.length || stats?.totalBlocks || telemetryEvents.length || MOCK_METRICS.totalBlocks);
 
   const navTabs = [
     { id: 0, label: 'Analytics console' },
@@ -620,7 +625,7 @@ export default function Dashboard() {
                   <LockIcon size={16} />
                 </span>
               </div>
-              <div className="kvv">{tripwireCount}</div>
+              <div className="kvv">{tripwireBlockCount}</div>
               <div className="cap" style={{ whiteSpace: 'nowrap' }}>
                 Auto-blocked by signature rules
               </div>
@@ -648,7 +653,7 @@ export default function Dashboard() {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
                 <span className="ct">Jailed IPs</span>
                 <span className="p" style={{ ['--c' as any]: 'var(--low)' }}>
-                  {displayJailedList.length} banned
+                  {jailedIps.length} banned
                 </span>
               </div>
 
@@ -662,8 +667,8 @@ export default function Dashboard() {
 
               {/* Scrollable container capped at max-h-[380px] */}
               <div style={{ maxHeight: '380px', overflowY: 'auto' }}>
-                {displayJailedList.length > 0 ? (
-                  displayJailedList.map((r) => {
+                {jailedIps.length > 0 ? (
+                  jailedIps.map((r) => {
                     const isExpanded = !!expandedIps[r.ip];
                     return (
                       <div key={r.ip}>

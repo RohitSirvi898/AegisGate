@@ -20,6 +20,9 @@ export interface ThreatRecord {
   attackVector: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | string;
   summary: string;
+  attackType?: string;
+  rule?: string;
+  action?: string;
 }
 
 export interface PrototypeJailItem {
@@ -32,19 +35,30 @@ export interface PrototypeJailItem {
 
 export type ConnectionStatus = 'connected' | 'online' | 'rate_limited' | 'reconnecting' | 'offline' | 'unauthenticated';
 
-export const formatJailedIps = (ips: JailedIpRecord[]): PrototypeJailItem[] => {
-  return ips.map((item) => {
-    const ttlSec = item.ttl || 300;
+export const formatJailedIps = (ips: JailedIpRecord[] | unknown): PrototypeJailItem[] => {
+  let list: JailedIpRecord[] = [];
+  if (Array.isArray(ips)) {
+    list = ips as JailedIpRecord[];
+  } else if (ips && typeof ips === 'object') {
+    const obj = ips as Record<string, unknown>;
+    if (Array.isArray(obj.jailedIps)) list = obj.jailedIps as JailedIpRecord[];
+    else if (Array.isArray(obj.data)) list = obj.data as JailedIpRecord[];
+    else if (Array.isArray(obj.bans)) list = obj.bans as JailedIpRecord[];
+  }
+
+  return list.map((item) => {
+    const ip = item.ip || item.clientIp || 'Unknown IP';
+    const ttlSec = item.ttlRemaining ?? item.ttl ?? 300;
     const mins = Math.floor(ttlSec / 60);
     const secs = ttlSec % 60;
     const timeRemaining = `${mins}m ${secs < 10 ? '0' : ''}${secs}s`;
     const pct = Math.min(100, Math.round((ttlSec / 600) * 100));
     return {
-      ip: item.ip,
+      ip,
       timeRemaining,
       pct,
-      trigger: 'Rate limit / Signature rule',
-      lastRequest: 'Blocked at edge'
+      trigger: item.trigger || 'Rate limit / Signature rule',
+      lastRequest: item.lastRequest || 'Blocked at edge'
     };
   });
 };
@@ -74,7 +88,8 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
   const [stats, setStats] = useState({
     totalBlocks: 0,
     criticalCount: 0,
-    highCount: 0
+    highCount: 0,
+    tripwireCount: 0
   });
   const [circuitBreakers, setCircuitBreakers] = useState<CircuitBreakerRecord[]>([]);
   const [jailedList, setJailedList] = useState<PrototypeJailItem[]>([]);
@@ -95,6 +110,11 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
       if (!currentToken) {
         setConnectionStatus('unauthenticated');
         setLoading(false);
+        setJailedList([
+          { ip: '198.51.100.42', timeRemaining: '8m 05s', pct: 80, trigger: 'Rate limit', lastRequest: 'POST /oauth/token' },
+          { ip: '203.0.113.19', timeRemaining: '3m 30s', pct: 35, trigger: 'Rate limit', lastRequest: 'GET /api/v1/invoices' },
+          { ip: '91.198.174.3', timeRemaining: '6m 40s', pct: 65, trigger: 'Signature rule', lastRequest: 'POST /api/v1/auth/login' }
+        ]);
         return;
       }
 
@@ -188,7 +208,8 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
             setStats({
               totalBlocks: data.totalBlocks || 0,
               criticalCount: data.criticalCount || 0,
-              highCount: data.highCount || 0
+              highCount: data.highCount || 0,
+              tripwireCount: data.tripwireCount || data.tripwireBlocks || 0
             });
             anySuccess = true;
           }
@@ -297,6 +318,8 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
     stats,
     circuitBreakers,
     setCircuitBreakers,
+    jailedIps: jailedList,
+    setJailedIps: setJailedList,
     jailedList,
     setJailedList,
     connectionStatus,

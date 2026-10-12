@@ -140,7 +140,7 @@ routesConfig.forEach(({ path, target, roles }) => {
 
 // Resolves tenant configuration by API key with Redis caching and SSRF validation
 const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  const apiKey = req.headers['x-aegis-api-key'];
+  const apiKey = (req.headers['x-aegis-api-key'] || req.headers['x-api-key']) as string | undefined;
 
   if (!apiKey || typeof apiKey !== 'string' || apiKey.trim() === '') {
     sendGatewayError(res, 401, 'invalid_or_missing_credentials', req);
@@ -260,6 +260,7 @@ app.use(
     on: {
       proxyReq: (proxyReq, req, _res) => {
         proxyReq.removeHeader('x-aegis-api-key');
+        proxyReq.removeHeader('x-api-key');
         proxyReq.setHeader('X-Request-Id', (req as any).requestId || getOrSetRequestId(req as Request));
         proxyReq.setHeader('X-Shielded-By', 'AegisGate-Core');
         fixRequestBody(proxyReq, req);

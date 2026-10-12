@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 
 import { AuditLogModel } from './models/AuditLog.js';
+import { ThreatLogModel } from './models/threatLog.js';
 import { sendWebhookAlerts } from './utils/webhooks.js';
 
 dotenv.config();
@@ -89,6 +90,31 @@ export async function flushBatch(): Promise<void> {
 
     await AuditLogModel.insertMany(docs, { ordered: false });
     console.log(`💾 [MongoDB Bulk Insert] Successfully persisted ${docs.length} audit logs.`);
+
+    try {
+      const threatDocs = currentBatch
+        .filter(item => item.payload?.attackVector || item.payload?.rule || item.doc?.rule)
+        .map(item => ({
+          projectId: item.doc.projectId,
+          clientIp: item.doc.ip,
+          endpoint: item.doc.path,
+          method: item.doc.method,
+          timestamp: item.doc.createdAt || new Date(),
+          rawBody: typeof item.doc.body === 'string' ? item.doc.body : JSON.stringify(item.doc.body || ''),
+          category: item.payload?.category || 'Injection',
+          attackVector: item.payload?.attackVector || item.doc.rule || 'WAF_BLOCK',
+          severity: item.payload?.severity || 'HIGH',
+          summary: item.payload?.summary || `Blocked threat: ${item.doc.rule || item.payload?.attackVector}`,
+          createdAt: item.doc.createdAt || new Date()
+        }));
+
+      if (threatDocs.length > 0) {
+        await ThreatLogModel.insertMany(threatDocs, { ordered: false });
+        console.log(`💾 [ThreatLog Bulk Insert] Persisted ${threatDocs.length} threat logs.`);
+      }
+    } catch (threatErr: any) {
+      console.error('[ThreatLog Insert Error]:', threatErr.message);
+    }
 
     const lastMsg = currentBatch[currentBatch.length - 1]!.msg;
     channel?.ack(lastMsg, true);

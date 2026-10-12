@@ -64,10 +64,16 @@ export interface DeadLetterLog {
   createdAt?: string;
 }
 
-export interface JailedIpRecord {
-  ip: string;
-  ttl: number;
+export interface JailedIp {
+  ip?: string;
+  clientIp?: string;
+  ttl?: number;
+  ttlRemaining?: number;
+  trigger?: string;
+  lastRequest?: string;
 }
+
+export type JailedIpRecord = JailedIp;
 
 export interface CircuitBreakerRecord {
   origin: string;
@@ -81,6 +87,8 @@ export interface TelemetryResponse {
   totalBlocks: number;
   criticalCount: number;
   highCount: number;
+  tripwireCount?: number;
+  tripwireBlocks?: number;
   logs: any[];
 }
 
@@ -247,8 +255,9 @@ const parseRetryAfter = (response: Response): number | undefined => {
   return undefined;
 };
 
-export const fetchJailedIps = async (token?: string): Promise<JailedIpRecord[]> => {
+export const fetchJailedIps = async (token?: string): Promise<JailedIp[]> => {
   const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
@@ -259,8 +268,13 @@ export const fetchJailedIps = async (token?: string): Promise<JailedIpRecord[]> 
   if (!response.ok) {
     throw new ApiError(`Failed to fetch jailed IPs: ${response.status}`, response.status, parseRetryAfter(response));
   }
-  const data = await response.json();
-  return Array.isArray(data.jailedIps) ? data.jailedIps : [];
+  const json = await response.json();
+  // Robust unwrapping across common envelope shapes
+  if (Array.isArray(json)) return json;
+  if (Array.isArray(json.jailedIps)) return json.jailedIps;
+  if (Array.isArray(json.data)) return json.data;
+  if (Array.isArray(json.bans)) return json.bans;
+  return [];
 };
 
 export const unbanClientIp = async (ip: string, token?: string): Promise<void> => {
