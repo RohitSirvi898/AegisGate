@@ -83,12 +83,28 @@ export interface CircuitBreakerRecord {
   lastStateChange: number;
 }
 
+export interface LatencyOverhead {
+  p50: number;
+  p95: number;
+  p99: number;
+  sampleCount: number;
+}
+
+export interface TelemetryStats {
+  totalBlocks: number;
+  criticalCount: number;
+  highCount: number;
+  tripwireCount?: number;
+  overhead?: LatencyOverhead;
+}
+
 export interface TelemetryResponse {
   totalBlocks: number;
   criticalCount: number;
   highCount: number;
   tripwireCount?: number;
   tripwireBlocks?: number;
+  overhead?: LatencyOverhead;
   logs: any[];
 }
 

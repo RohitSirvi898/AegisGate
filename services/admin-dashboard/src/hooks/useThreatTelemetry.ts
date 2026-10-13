@@ -7,8 +7,12 @@ import {
   fetchTelemetry,
   type CircuitBreakerRecord,
   type JailedIpRecord,
-  type TelemetryResponse
+  type LatencyOverhead,
+  type TelemetryResponse,
+  type TelemetryStats
 } from '../services/api';
+
+export type { LatencyOverhead, TelemetryStats };
 
 export interface ThreatRecord {
   _id: string;
@@ -85,11 +89,12 @@ export const getStoredToken = (): string | null => {
 
 export const useThreatTelemetry = (activeProjectId: string | null, token: string | null) => {
   const [threats, setThreats] = useState<ThreatRecord[]>([]);
-  const [stats, setStats] = useState({
+  const [stats, setStats] = useState<TelemetryStats>({
     totalBlocks: 0,
     criticalCount: 0,
     highCount: 0,
-    tripwireCount: 0
+    tripwireCount: 0,
+    overhead: undefined
   });
   const [circuitBreakers, setCircuitBreakers] = useState<CircuitBreakerRecord[]>([]);
   const [jailedList, setJailedList] = useState<PrototypeJailItem[]>([]);
@@ -209,7 +214,8 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
               totalBlocks: data.totalBlocks || 0,
               criticalCount: data.criticalCount || 0,
               highCount: data.highCount || 0,
-              tripwireCount: data.tripwireCount || data.tripwireBlocks || 0
+              tripwireCount: data.tripwireCount || data.tripwireBlocks || 0,
+              overhead: data.overhead
             });
             anySuccess = true;
           }

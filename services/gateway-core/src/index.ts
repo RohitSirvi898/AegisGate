@@ -29,6 +29,7 @@ import { usersRouter } from './routes/users.js';
 import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './utils/errors.js';
 import { getClientIp } from './utils/ip.js';
 import { getSsrfSafeAgent, ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
+import { latencyTracker } from './utils/latencyTracker.js';
 
 dotenv.config();
 
@@ -37,6 +38,15 @@ const PORT = process.env.PORT || 8080;
 
 http.globalAgent = ssrfHttpAgent;
 https.globalAgent = ssrfHttpsAgent;
+
+app.use((req: Request, res: Response, next: NextFunction): void => {
+  const startHr = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
+    latencyTracker.record(durationMs);
+  });
+  next();
+});
 
 app.use(cors({
   exposedHeaders: ['Retry-After', 'X-Request-Id', 'X-Shielded-By']

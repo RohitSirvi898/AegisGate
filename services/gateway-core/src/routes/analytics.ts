@@ -7,6 +7,7 @@ import { requireAuth, type AuthRequest } from '../middleware/requireAuth.js';
 import { DeadLetterModel } from '../models/deadLetter.js';
 import { ProjectModel } from '../models/project.js';
 import { ThreatLogModel } from '../models/threatLog.js';
+import { latencyTracker } from '../utils/latencyTracker.js';
 
 const analyticsRouter = Router();
 
@@ -57,12 +58,20 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
       ]
     });
 
+    const overhead = latencyTracker.getQuantiles();
+
     return res.status(200).json({
       totalBlocks,
       criticalCount,
       highCount,
       tripwireCount: tripwireBlocks,
       tripwireBlocks,
+      overhead: {
+        p50: overhead.p50,
+        p95: overhead.p95,
+        p99: overhead.p99,
+        sampleCount: overhead.sampleCount,
+      },
       logs
     });
   } catch (error: any) {

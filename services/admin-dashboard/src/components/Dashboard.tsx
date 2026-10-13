@@ -639,9 +639,21 @@ export default function Dashboard() {
                   <CheckIcon size={16} />
                 </span>
               </div>
-              <div className="kvv">p95 4.8 ms</div>
+              <div className="kvv">
+                {stats?.overhead && stats.overhead.sampleCount > 0 ? (
+                  <>p95 {stats.overhead.p95.toFixed(1)} ms</>
+                ) : (
+                  <span style={{ color: 'var(--t3)', fontSize: '20px' }}>Awaiting traffic</span>
+                )}
+              </div>
               <div className="cap" style={{ whiteSpace: 'nowrap' }}>
-                p50 1.8 ms - p99 8.2 ms - last 24h
+                {stats?.overhead && stats.overhead.sampleCount > 0 ? (
+                  <>
+                    p50 {stats.overhead.p50.toFixed(1)} ms · p99 {stats.overhead.p99.toFixed(1)} ms · {stats.overhead.sampleCount} samples
+                  </>
+                ) : (
+                  <>Continuous in-memory reservoir sample</>
+                )}
               </div>
             </div>
           </div>
