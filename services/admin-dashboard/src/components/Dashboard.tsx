@@ -217,9 +217,9 @@ const mapThreatRecordToPrototypeEvent = (t: ThreatRecord, idx: number): Prototyp
   const sevRaw = (t.severity || '').toLowerCase();
   const sev =
     sevRaw === 'critical' ? 'Critical' :
-    sevRaw === 'high' ? 'High' :
-    sevRaw === 'medium' ? 'Medium' :
-    sevRaw === 'low' ? 'Low' : 'High';
+      sevRaw === 'high' ? 'High' :
+        sevRaw === 'medium' ? 'Medium' :
+          sevRaw === 'low' ? 'Low' : 'High';
   return {
     severity: sev,
     code: t._id ? 'EV-' + t._id.slice(-5) : `EV-1049${idx}`,
@@ -412,9 +412,9 @@ export default function Dashboard() {
 
   const selectedEvent =
     isInspectorOpen &&
-    selectedThreatIndex !== null &&
-    selectedThreatIndex >= 0 &&
-    selectedThreatIndex < filteredThreats.length
+      selectedThreatIndex !== null &&
+      selectedThreatIndex >= 0 &&
+      selectedThreatIndex < filteredThreats.length
       ? filteredThreats[selectedThreatIndex]
       : null;
 
@@ -423,7 +423,7 @@ export default function Dashboard() {
   // 1. Critical & High Threats:
   const criticalThreatCount = threats.filter((t) => {
     const sev = (t.severity || '').toLowerCase();
-    return sev === 'critical' || sev === 'high';
+    return sev === 'critical';
   }).length || (stats?.criticalCount ? stats.criticalCount + (stats?.highCount || 0) : (token ? 0 : MOCK_METRICS.criticalCount));
 
   // 2. Tripwire Signature Blocks:
@@ -752,8 +752,8 @@ export default function Dashboard() {
                       cb.state === 'CLOSED'
                         ? { label: 'Closed', color: 'ok' }
                         : cb.state === 'OPEN'
-                        ? { label: 'Open', color: 'crit' }
-                        : { label: 'Half-open', color: 'med' };
+                          ? { label: 'Open', color: 'crit' }
+                          : { label: 'Half-open', color: 'med' };
                     return (
                       <div key={cb.origin} className="in" style={{ display: 'grid', gap: '12px', padding: '16px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
