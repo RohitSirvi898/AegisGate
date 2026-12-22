@@ -1,12 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useToast } from '../context/ToastContext';
-import { fetchDeadLetterLogs, type DeadLetterLog } from '../services/api';
+import { ApiError, fetchDeadLetterLogs, type DeadLetterLog } from '../services/api';
 import { CloseIcon, ShieldCheckIcon } from './Icons';
 
 interface DLQMonitorProps {
   activeProjectId: string | null;
   token: string | null;
+  onUnauthorized?: () => void;
 }
 
 interface DisplayMessage {
@@ -45,62 +46,92 @@ const prototypeMockMessages: DisplayMessage[] = [
   }
 ];
 
-export default function DLQMonitor({ activeProjectId, token }: DLQMonitorProps) {
+export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: DLQMonitorProps) {
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [inspectOpen, setInspectOpen] = useState<boolean>(true);
   const [lastRefreshed, setLastRefreshed] = useState<string>('13:26:02 UTC');
   const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
   const [isSimulationEmpty, setIsSimulationEmpty] = useState<boolean>(true);
+  const requestGenRef = useRef<number>(0);
 
   const { showToast } = useToast();
 
   const loadData = async () => {
-    setLoading(true);
+    const gen = ++requestGenRef.current;
     const now = new Date();
     const utcTime = now.toTimeString().split(' ')[0] + ' UTC';
     setLastRefreshed(utcTime);
 
-    if (activeProjectId && token) {
-      try {
-        const liveLogs: DeadLetterLog[] = await fetchDeadLetterLogs(activeProjectId, token);
-        if (liveLogs && liveLogs.length > 0) {
-          const mapped: DisplayMessage[] = liveLogs.map((log) => {
-            const timePart = log.timestamp ? log.timestamp.split('T')[1]?.slice(0, 8) || '12:00:00' : '12:00:00';
-            return {
-              id: log._id ? (log._id.length > 10 ? 'DLQ-' + log._id.slice(-4) : log._id) : 'DLQ-9999',
-              time: timePart,
-              receivedFull: log.timestamp || `${now.toISOString().split('T')[0]} ${timePart} UTC`,
-              reason: log.errorReason || 'Processing failure',
-              retries: `${log.retryCount ?? 3} of 3`,
-              payload: log.rawBody || JSON.stringify(log.payload || { event: 'request_blocked' }, null, 2)
-            };
-          });
-          setMessages(mapped);
-          setIsSimulationEmpty(false);
-          setLoading(false);
-          return;
-        }
-      } catch {
-        // Fallback to local state
-      }
+    if (!token) {
+      setError(null);
+      setMessages([]);
+      setIsSimulationEmpty((prev) => !prev);
+      setLoading(false);
+      return;
     }
 
-    if (!token || !activeProjectId) {
-      setIsSimulationEmpty((prev) => !prev);
-    } else {
+    if (!activeProjectId) {
+      setError(null);
       setMessages([]);
       setIsSimulationEmpty(true);
+      setLoading(false);
+      return;
     }
-    setLoading(false);
+
+    setLoading(true);
+    setError(null);
+    try {
+      const liveLogs: DeadLetterLog[] = await fetchDeadLetterLogs(activeProjectId, token);
+      if (gen !== requestGenRef.current) return;
+
+      const mapped: DisplayMessage[] = (liveLogs || []).map((log) => {
+        const timePart = log.timestamp ? log.timestamp.split('T')[1]?.slice(0, 8) || '12:00:00' : '12:00:00';
+        return {
+          id: log._id ? (log._id.length > 10 ? 'DLQ-' + log._id.slice(-4) : log._id) : 'DLQ-9999',
+          time: timePart,
+          receivedFull: log.timestamp || `${now.toISOString().split('T')[0]} ${timePart} UTC`,
+          reason: log.errorReason || 'Processing failure',
+          retries: `${log.retryCount ?? 3} of 3`,
+          payload: log.rawBody || JSON.stringify(log.payload || { event: 'request_blocked' }, null, 2)
+        };
+      });
+      setMessages(mapped);
+      setIsSimulationEmpty(mapped.length === 0);
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setMessages([]);
+        setError('Session expired (401). Please sign in again.');
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      setMessages([]);
+      setError(err?.message || 'Failed to load dead-letter queue from gateway.');
+    } finally {
+      if (gen === requestGenRef.current) {
+        setLoading(false);
+      }
+    }
   };
 
   useEffect(() => {
+    // Clear previous project/session state immediately and invalidate in-flight requests
+    requestGenRef.current++;
+    setMessages([]);
+    setError(null);
+    setSelectedIndex(0);
+    setLoading(false);
+
     if (activeProjectId && token) {
       loadData();
     } else {
       setIsSimulationEmpty(true);
     }
+    return () => {
+      requestGenRef.current++;
+    };
   }, [activeProjectId, token]);
 
   const activeList = token ? messages : (isSimulationEmpty ? [] : prototypeMockMessages);
@@ -155,7 +186,15 @@ export default function DLQMonitor({ activeProjectId, token }: DLQMonitorProps) 
       </div>
 
       {/* Queue Body */}
-      {activeList.length === 0 ? (
+      {error ? (
+        <div className="card" style={{ textAlign: 'center', padding: '56px', display: 'grid', gap: '12px', justifyItems: 'center' }}>
+          <span className="p" style={{ ['--c' as any]: 'var(--crit)' }}>
+            <i></i>Load failed
+          </span>
+          <div className="ct">Unable to load dead-letter messages</div>
+          <div style={{ color: 'var(--t2)' }}>{error}</div>
+        </div>
+      ) : activeList.length === 0 ? (
         <div className="card" style={{ textAlign: 'center', padding: '72px', display: 'grid', gap: '12px', justifyItems: 'center' }}>
           <span style={{ color: 'var(--ok)', display: 'inline-flex' }}>
             <ShieldCheckIcon size={40} />

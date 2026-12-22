@@ -52,7 +52,7 @@ services:
       - MONGO_URI=${MONGO_URI}
       - REDIS_URL=redis://aegis_cache:6379
       - RABBITMQ_URL=amqp://aegis_queue:5672
-      - JWT_SECRET=${JWT_SECRET}
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set to a strong secret (minimum 32 characters)}
       - ALLOW_PRIVATE_UPSTREAMS=${ALLOW_PRIVATE_UPSTREAMS:-false}
       - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
     depends_on:

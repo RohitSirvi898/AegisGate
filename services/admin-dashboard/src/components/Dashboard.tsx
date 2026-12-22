@@ -239,25 +239,25 @@ const mapThreatRecordToPrototypeEvent = (t: ThreatRecord, idx: number): Prototyp
 };
 
 export default function Dashboard() {
-  const { token, activeProjectId, setActiveProject, logout, isLoading } = useAuth();
+  const { token, user, activeProjectId, setActiveProject, logout, isLoading } = useAuth();
   const navigate = useNavigate();
   const { showToast } = useToast();
 
+  const isSampleMode = !token;
+  const isOperator = Boolean(token && user?.role === 'operator');
+
   const [activeTab, setActiveTab] = useState<number>(0);
 
-  const [projects, setProjects] = useState<Project[]>(() => {
-    if (!token) return MOCK_PROJECTS;
-    try {
-      const saved = localStorage.getItem('aegis_projects');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Never persist full project records (API keys / webhook secrets) to localStorage.
+  const [projects, setProjects] = useState<Project[]>(() => (!token ? MOCK_PROJECTS : []));
+  const [projectsError, setProjectsError] = useState<string | null>(null);
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [sampleBannerVisible, setSampleBannerVisible] = useState(true);
   const projectMenuRef = useRef<HTMLDivElement>(null);
+  const sessionGenRef = useRef<number>(0);
+  const [renderedToken, setRenderedToken] = useState<string | null>(token);
+  const isSessionTransition = renderedToken !== token;
 
   const selectedProject = { id: activeProjectId };
   const {
@@ -268,7 +268,7 @@ export default function Dashboard() {
     setJailedIps,
     connectionStatus,
     refetch
-  } = useThreatTelemetry(selectedProject?.id, token);
+  } = useThreatTelemetry(selectedProject?.id, token, user?.role, logout);
 
   const [expandedIps, setExpandedIps] = useState<Record<string, boolean>>({});
   const [unbanModalIp, setUnbanModalIp] = useState<string | null>(null);
@@ -281,6 +281,24 @@ export default function Dashboard() {
   const [selectedThreatIndex, setSelectedThreatIndex] = useState<number | null>(0);
   const [isInspectorOpen, setIsInspectorOpen] = useState<boolean>(true);
   const [headersAccordionOpen, setHeadersAccordionOpen] = useState(false);
+
+  // Advance session generation and clear sensitive UI state whenever token changes or Dashboard unmounts
+  useEffect(() => {
+    setRenderedToken(token);
+    sessionGenRef.current++;
+    setUnbanModalIp(null);
+    setProjectsError(null);
+    setSelectedThreatIndex(0);
+    setExpandedIps({});
+    if (!token) {
+      setProjects(MOCK_PROJECTS);
+    } else {
+      setProjects([]);
+    }
+    return () => {
+      sessionGenRef.current++;
+    };
+  }, [token]);
 
   useEffect(() => {
     if (!timeMenuOpen) return;
@@ -304,52 +322,62 @@ export default function Dashboard() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [projectMenuOpen]);
 
-  // Load Projects (Auth-aware, persists to localStorage to prevent reload context loss)
+  // Load Projects (Auth-aware; never caches project API keys or webhook secrets in localStorage)
   useEffect(() => {
     if (!token) {
       setProjects(MOCK_PROJECTS);
+      setProjectsError(null);
+      try {
+        localStorage.removeItem('aegis_projects');
+      } catch {
+        // ignore
+      }
       return;
     }
 
+    let cancelled = false;
+    const gen = sessionGenRef.current;
     const loadProjects = async () => {
       try {
+        setProjectsError(null);
         const data = await fetchProjects(token);
+        if (cancelled || gen !== sessionGenRef.current) return;
+        try {
+          localStorage.removeItem('aegis_projects');
+        } catch {
+          // ignore
+        }
         if (data && data.length > 0) {
           setProjects(data);
-          try {
-            localStorage.setItem('aegis_projects', JSON.stringify(data));
-          } catch {
-            // Storage quota fallback
-          }
           if (!activeProjectId || !data.some((p) => p._id === activeProjectId)) {
             setActiveProject(data[0]._id);
           }
         } else {
           setProjects([]);
-          localStorage.removeItem('aegis_projects');
           setActiveProject(null);
         }
-      } catch {
-        try {
-          const saved = localStorage.getItem('aegis_projects');
-          if (saved) {
-            const parsed = JSON.parse(saved);
-            if (parsed.length > 0) {
-              setProjects(parsed);
-              if (!activeProjectId) {
-                setActiveProject(parsed[0]._id);
-              }
-            }
-          }
-        } catch {
-          // Retain current in-memory state
+      } catch (err: any) {
+        if (cancelled || gen !== sessionGenRef.current) return;
+        if (err?.status === 401) {
+          logout();
+          return;
         }
+        setProjects([]);
+        setProjectsError(err?.message || 'Failed to load projects from gateway.');
       }
     };
     loadProjects();
-  }, [token, activeProjectId, setActiveProject]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token, activeProjectId, setActiveProject, logout]);
 
-  if (isLoading) {
+  // Reset selected threat inspector index when switching projects or auth state
+  useEffect(() => {
+    setSelectedThreatIndex(0);
+  }, [activeProjectId, token]);
+
+  if (isLoading || isSessionTransition) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)' }}>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '16px' }}>
@@ -362,32 +390,58 @@ export default function Dashboard() {
     );
   }
 
-  const activeProject = token
-    ? (projects.find((p) => p._id === activeProjectId) || projects[0] || null)
-    : (projects.find((p) => p._id === activeProjectId) || projects[0] || null);
+  // Never render previous-session values during a token transition frame
+  const scopedProjects = isSessionTransition ? (token ? [] : MOCK_PROJECTS) : projects;
+  const activeProject = isSessionTransition
+    ? null
+    : (scopedProjects.find((p) => p._id === activeProjectId) || scopedProjects[0] || null);
 
   const handleConfirmUnban = async () => {
     if (!unbanModalIp) return;
     const ip = unbanModalIp;
+    const gen = sessionGenRef.current;
     setUnbanModalIp(null);
+
+    if (isSampleMode || !isOperator) {
+      showToast('Operator sign-in required to unban IPs.');
+      return;
+    }
 
     try {
       await unbanClientIp(ip, token || undefined);
-    } catch {
-      // Allow optimistic UI update
+      if (gen !== sessionGenRef.current) return;
+      setJailedIps((prev) => (Array.isArray(prev) ? prev.filter((item) => item.ip !== ip) : []));
+      showToast('IP unbanned');
+    } catch (err: any) {
+      if (gen !== sessionGenRef.current) return;
+      if (err?.status === 401) {
+        logout();
+        return;
+      }
+      showToast(err?.message || `Failed to unban ${ip}`);
     }
-
-    setJailedIps((prev) => (Array.isArray(prev) ? prev.filter((item) => item.ip !== ip) : []));
-    showToast('IP unbanned');
   };
 
   const handleFlushTelemetry = async () => {
-    try {
-      await refetch();
-    } catch {
-      // Suppress network refresh errors
+    const gen = sessionGenRef.current;
+    if (isSampleMode) {
+      showToast('Read-only sample preview — live refresh unavailable');
+      return;
     }
-    showToast('Telemetry flushed');
+    try {
+      const result = await refetch();
+      if (gen !== sessionGenRef.current) return;
+      if (result.ok) {
+        showToast('Telemetry refreshed');
+      } else if (result.partial) {
+        showToast(result.message || 'Project telemetry failed to refresh (admin data updated)');
+      } else {
+        showToast(result.message || 'Failed to refresh telemetry');
+      }
+    } catch (err: any) {
+      if (gen !== sessionGenRef.current) return;
+      showToast(err?.message || 'Failed to refresh telemetry');
+    }
   };
 
   const displayCircuitBreakers: CircuitBreakerRecord[] = token ? circuitBreakers : (circuitBreakers.length > 0 ? circuitBreakers : MOCK_CIRCUIT_BREAKERS);
@@ -564,7 +618,7 @@ export default function Dashboard() {
       {/* Sample Data Banner when not logged in */}
       {!token && sampleBannerVisible && activeTab === 0 && (
         <div className="bn">
-          Showing sample data.{' '}
+          Showing sample data (read-only preview).{' '}
           <button className="lk" onClick={() => navigate('/auth')}>
             Sign in
           </button>
@@ -575,6 +629,11 @@ export default function Dashboard() {
           >
             <CloseIcon size={14} />
           </span>
+        </div>
+      )}
+      {token && projectsError && activeTab === 0 && (
+        <div className="bn" style={{ background: 'rgba(224, 112, 127, 0.14)', color: '#EDA0AA' }}>
+          {projectsError}
         </div>
       )}
 
@@ -658,7 +717,8 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Row 2 — Jailed IPs (60%) & Upstream Circuit Breakers (40%) with items-start alignment (Bug 3) */}
+          {/* Row 2 — Operator-only global panels: Jailed IPs (60%) & Upstream Circuit Breakers (40%) */}
+          {(isOperator || isSampleMode) && (
           <div className="row" style={{ gridTemplateColumns: '3fr 2fr', alignItems: 'start' }}>
             {/* Jailed IPs Card - Constrained max height and structural min-height */}
             <div className="card" style={{ minHeight: '440px', display: 'flex', flexDirection: 'column' }}>
@@ -712,6 +772,8 @@ export default function Dashboard() {
                           <button
                             type="button"
                             className="sc sm"
+                            disabled={isSampleMode}
+                            title={isSampleMode ? 'Read-only preview' : 'Unban IP'}
                             onClick={() => setUnbanModalIp(r.ip)}
                           >
                             Unban
@@ -793,6 +855,7 @@ export default function Dashboard() {
               </div>
             </div>
           </div>
+          )}
 
           {/* Row 3 — Live Threat Stream (62%) & Payload Inspector (38%) with items-start alignment (Bug 3) */}
           <div className="row" style={{ gridTemplateColumns: '62fr 38fr', alignItems: 'start' }}>
@@ -1062,16 +1125,10 @@ export default function Dashboard() {
       {activeTab === 1 && (
         <TenantProvisioning
           token={token}
-          onProjectCreated={(newProj) => {
-            setProjects((prev) => {
-              const next = [...prev, newProj];
-              try {
-                localStorage.setItem('aegis_projects', JSON.stringify(next));
-              } catch {
-                // ignore
-              }
-              return next;
-            });
+          onUnauthorized={logout}
+          onProjectCreated={(newProj: Project) => {
+            if (!token || isSessionTransition) return;
+            setProjects((prev) => [...prev, newProj]);
             setActiveProject(newProj._id);
             showToast('Project provisioned');
           }}
@@ -1083,23 +1140,17 @@ export default function Dashboard() {
         <ProjectSettings
           activeProject={activeProject}
           token={token}
-          onProjectUpdated={(updated) => {
-            setProjects((prev) => {
-              const next = prev.map((p) => (p._id === updated._id ? updated : p));
-              try {
-                localStorage.setItem('aegis_projects', JSON.stringify(next));
-              } catch {
-                // ignore
-              }
-              return next;
-            });
+          onUnauthorized={logout}
+          onProjectUpdated={(updated: Project) => {
+            if (!token || isSessionTransition) return;
+            setProjects((prev) => prev.map((p) => (p._id === updated._id ? updated : p)));
           }}
         />
       )}
 
       {/* Screen 4: DLQ Monitor */}
       {activeTab === 3 && (
-        <DLQMonitor activeProjectId={activeProject?._id || null} token={token} />
+        <DLQMonitor activeProjectId={activeProject?._id || null} token={token} onUnauthorized={logout} />
       )}
 
       {/* FOOTER */}

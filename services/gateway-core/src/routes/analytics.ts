@@ -150,23 +150,40 @@ analyticsRouter.post('/telemetry', async (req: Request, res: Response) => {
   }
 });
 
+async function verifyOwnedProject(req: AuthRequest, res: Response): Promise<{ projectId: string } | null> {
+  const rawProjectId = req.headers['x-project-id'];
+  const projectId = typeof rawProjectId === 'string' ? rawProjectId.trim() : '';
+
+  if (!projectId || !mongoose.Types.ObjectId.isValid(projectId)) {
+    res.status(403).json({
+      error: 'Forbidden',
+      message: 'Invalid project identifier or access denied.'
+    });
+    return null;
+  }
+
+  const project = await ProjectModel.findOne({
+    _id: projectId,
+    developerId: new mongoose.Types.ObjectId(String(req.user!.userId))
+  }).select('_id').lean();
+
+  if (!project) {
+    res.status(403).json({
+      error: 'Forbidden',
+      message: 'Access denied to this project context.'
+    });
+    return null;
+  }
+
+  return { projectId: String(project._id) };
+}
+
 analyticsRouter.get('/dlq', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const projectId = req.headers['x-project-id'] as string;
-    if (!projectId || !mongoose.Types.ObjectId.isValid(projectId)) {
-      return res.status(403).json({ error: 'Forbidden', message: 'Invalid project identifier or access denied.' });
-    }
+    const owned = await verifyOwnedProject(req, res);
+    if (!owned) return;
 
-    const project = await ProjectModel.findOne({
-      _id: projectId,
-      developerId: new mongoose.Types.ObjectId(String(req.user!.userId))
-    });
-
-    if (!project) {
-      return res.status(403).json({ error: 'Forbidden', message: 'Access denied to this project context.' });
-    }
-
-    const logs = await DeadLetterModel.find({ projectId }).sort({ createdAt: -1 }).limit(50);
+    const logs = await DeadLetterModel.find({ projectId: owned.projectId }).sort({ createdAt: -1 }).limit(50);
     return res.status(200).json(logs);
   } catch (error: any) {
     console.error('❌ Failed to fetch DLQ messages:', error.message);
@@ -176,42 +193,45 @@ analyticsRouter.get('/dlq', requireAuth, async (req: AuthRequest, res: Response)
 
 analyticsRouter.post('/dlq/:id/retry', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    const owned = await verifyOwnedProject(req, res);
+    if (!owned) return;
+
     const id = String(req.params.id);
     if (!id || !mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid message ID format.' });
     }
 
-    const doc = await DeadLetterModel.findById(id);
+    // Scope lookup strictly to the authenticated owner's projectId
+    const doc = await DeadLetterModel.findOne({ _id: id, projectId: owned.projectId });
     if (!doc) {
       return res.status(404).json({ error: 'Not Found', message: 'Dead-letter message not found.' });
     }
 
-    await publishThreatLog({
-      projectId: doc.projectId,
-      clientIp: doc.clientIp,
-      endpoint: doc.endpoint,
-      method: doc.method,
-      timestamp: doc.timestamp.toISOString(),
-      rawBody: doc.rawBody
+    // Phase 1.1 (R02): fail closed without publishing or deleting until confirmed
+    // broker delivery and idempotency are implemented in Phase 5.
+    return res.status(503).json({
+      success: false,
+      error: 'retry_unavailable',
+      message: 'DLQ retry is temporarily disabled pending confirmed broker delivery (Phase 5). Message retained.'
     });
-
-    await DeadLetterModel.findByIdAndDelete(id);
-
-    return res.status(200).json({ success: true, message: 'Message re-queued successfully.' });
   } catch (error: any) {
-    console.error('❌ Failed to re-queue DLQ message:', error.message);
-    return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to re-queue dead-letter message.' });
+    console.error('❌ Failed to validate DLQ retry request:', error.message);
+    return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to process dead-letter retry request.' });
   }
 });
 
 analyticsRouter.delete('/dlq/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
+    const owned = await verifyOwnedProject(req, res);
+    if (!owned) return;
+
     const id = String(req.params.id);
     if (!id || !mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid message ID format.' });
     }
 
-    const doc = await DeadLetterModel.findByIdAndDelete(id);
+    // Atomic delete scoped strictly to the authenticated owner's projectId
+    const doc = await DeadLetterModel.findOneAndDelete({ _id: id, projectId: owned.projectId });
     if (!doc) {
       return res.status(404).json({ error: 'Not Found', message: 'Dead-letter message not found.' });
     }

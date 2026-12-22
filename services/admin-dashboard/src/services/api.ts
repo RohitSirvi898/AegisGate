@@ -28,13 +28,6 @@ export const getAuthHeader = (): Record<string, string> => {
   } catch {
     // Local storage access fallback
   }
-  try {
-    if (!token && typeof sessionStorage !== 'undefined') {
-      token = sessionStorage.getItem('aegis_token');
-    }
-  } catch {
-    // Session storage access fallback
-  }
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
@@ -109,20 +102,16 @@ export interface TelemetryResponse {
 }
 
 export const fetchProjects = async (token?: string): Promise<Project[]> => {
-  try {
-    const response = await fetch(`${baseURL}/api/v1/projects`, {
-      headers: {
-        ...getAuthHeader(),
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      }
-    });
-    if (!response.ok) {
-      return [];
+  const response = await fetch(`${baseURL}/api/v1/projects`, {
+    headers: {
+      ...getAuthHeader(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
     }
-    return await response.json();
-  } catch {
-    return [];
+  });
+  if (!response.ok) {
+    throw new ApiError(`Failed to fetch projects (HTTP ${response.status})`, response.status, parseRetryAfter(response));
   }
+  return await response.json();
 };
 
 export const createProject = async (
@@ -142,7 +131,7 @@ export const createProject = async (
 
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
-    throw new Error(errData.message || `Failed to create project (HTTP ${response.status})`);
+    throw new ApiError(errData.message || `Failed to create project (HTTP ${response.status})`, response.status, parseRetryAfter(response));
   }
 
   return response.json();
@@ -165,7 +154,7 @@ export const updateProjectSettings = async (
 
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
-    throw new Error(errData.message || `Failed to update project settings (HTTP ${response.status})`);
+    throw new ApiError(errData.message || `Failed to update project settings (HTTP ${response.status})`, response.status, parseRetryAfter(response));
   }
 
   return response.json();
@@ -175,25 +164,21 @@ export const fetchDeadLetterLogs = async (
   projectId: string,
   token?: string
 ): Promise<DeadLetterLog[]> => {
-  try {
-    const response = await fetch(`${baseURL}/api/v1/analytics/dlq`, {
-      headers: {
-        'X-Project-Id': projectId,
-        ...getAuthHeader(),
-        ...(token ? { Authorization: `Bearer ${token}` } : {})
-      },
-      signal: AbortSignal.timeout(3000)
-    });
+  const response = await fetch(`${baseURL}/api/v1/analytics/dlq`, {
+    headers: {
+      'X-Project-Id': projectId,
+      ...getAuthHeader(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    signal: AbortSignal.timeout(3000)
+  });
 
-    if (!response.ok) {
-      throw new Error(`HTTP Error ${response.status}`);
-    }
-
-    const data = await response.json();
-    return Array.isArray(data) ? data : data.logs || [];
-  } catch {
-    return [];
+  if (!response.ok) {
+    throw new ApiError(`Failed to fetch DLQ logs (HTTP ${response.status})`, response.status, parseRetryAfter(response));
   }
+
+  const data = await response.json();
+  return Array.isArray(data) ? data : data.logs || [];
 };
 
 export const fetchDlqStats = async (projectId?: string, token?: string): Promise<{ count: number }> => {
@@ -216,11 +201,13 @@ export const fetchDlqStats = async (projectId?: string, token?: string): Promise
 
 export const retryDeadLetterMessage = async (
   messageId: string,
+  projectId: string,
   token?: string
 ): Promise<void> => {
   const response = await fetch(`${baseURL}/api/v1/analytics/dlq/${messageId}/retry`, {
     method: 'POST',
     headers: {
+      'X-Project-Id': projectId,
       ...getAuthHeader(),
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     }
@@ -228,17 +215,19 @@ export const retryDeadLetterMessage = async (
 
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
-    throw new Error(errData.message || `Failed to re-queue message ${messageId}`);
+    throw new ApiError(errData.message || `Failed to re-queue message ${messageId}`, response.status);
   }
 };
 
 export const purgeDeadLetterMessage = async (
   messageId: string,
+  projectId: string,
   token?: string
 ): Promise<void> => {
   const response = await fetch(`${baseURL}/api/v1/analytics/dlq/${messageId}`, {
     method: 'DELETE',
     headers: {
+      'X-Project-Id': projectId,
       ...getAuthHeader(),
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     }
@@ -246,7 +235,7 @@ export const purgeDeadLetterMessage = async (
 
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
-    throw new Error(errData.message || `Failed to purge message ${messageId}`);
+    throw new ApiError(errData.message || `Failed to purge message ${messageId}`, response.status);
   }
 };
 
@@ -306,7 +295,7 @@ export const unbanClientIp = async (ip: string, token?: string): Promise<void> =
   });
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
-    throw new Error(errData.message || `Failed to unban IP ${ip}`);
+    throw new ApiError(errData.message || `Failed to unban IP ${ip}`, response.status, parseRetryAfter(response));
   }
 };
 
@@ -342,7 +331,13 @@ export const fetchTelemetry = async (projectId: string, token?: string): Promise
   return response.json();
 };
 
-export const login = async (credentials: { email: string; password: string }): Promise<{ token: string }> => {
+export interface AuthUser {
+  id: string;
+  email: string;
+  role: 'tenant' | 'operator';
+}
+
+export const login = async (credentials: { email: string; password: string }): Promise<{ token: string; user?: AuthUser }> => {
   const response = await fetch(`${baseURL}/api/v1/auth/login`, {
     method: 'POST',
     headers: {
@@ -350,17 +345,17 @@ export const login = async (credentials: { email: string; password: string }): P
     },
     body: JSON.stringify({
       email: credentials.email.trim(),
-      password: credentials.password.trim()
+      password: credentials.password
     })
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.message || `HTTP error ${response.status}`);
   }
   return data;
 };
 
-export const register = async (credentials: { email: string; password: string }): Promise<{ token: string }> => {
+export const register = async (credentials: { email: string; password: string }): Promise<{ token: string; user?: AuthUser }> => {
   const response = await fetch(`${baseURL}/api/v1/auth/register`, {
     method: 'POST',
     headers: {
@@ -368,10 +363,10 @@ export const register = async (credentials: { email: string; password: string })
     },
     body: JSON.stringify({
       email: credentials.email.trim(),
-      password: credentials.password.trim()
+      password: credentials.password
     })
   });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.message || `HTTP error ${response.status}`);
   }

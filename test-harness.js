@@ -8,19 +8,33 @@ import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 
 const GATEWAY_URL = process.env.GATEWAY_URL || 'http://localhost:8080';
-const API_KEY = process.env.AEGIS_API_KEY || 'ag_live_b76b0ba9170c8d2d3dfa75436def3c1f07f34015af94a092';
-const PROJECT_ID = process.env.AEGIS_PROJECT_ID || '6acc54c5eea148781c9a0e20';
-const DEVELOPER_ID = process.env.AEGIS_DEVELOPER_ID || '6acc4a97eea148781c9a0e1f';
-const JWT_SECRET = process.env.JWT_SECRET || 'aegis_fallback_jwt_secret_key_123';
+const API_KEY = process.env.AEGIS_API_KEY || '';
+const PROJECT_ID = process.env.AEGIS_PROJECT_ID || '';
+const DEVELOPER_ID = process.env.AEGIS_DEVELOPER_ID || '';
+const OPERATOR_USER_ID = process.env.AEGIS_OPERATOR_USER_ID || '';
+const JWT_SECRET = process.env.JWT_SECRET || '';
+const JWT_ISSUER = process.env.JWT_ISSUER || 'aegisgate-control-plane';
+const JWT_AUDIENCE = process.env.JWT_AUDIENCE || 'aegisgate-dashboard';
 const TARGET_PATH = '/api/v1/test/resource';
 const UPSTREAM_PORT = 5000;
 
+if (!API_KEY || !PROJECT_ID || !DEVELOPER_ID || !OPERATOR_USER_ID || !JWT_SECRET) {
+  console.error('Missing required harness env vars: AEGIS_API_KEY, AEGIS_PROJECT_ID, AEGIS_DEVELOPER_ID, AEGIS_OPERATOR_USER_ID, JWT_SECRET');
+  process.exit(1);
+}
+if (OPERATOR_USER_ID === DEVELOPER_ID) {
+  console.error('AEGIS_OPERATOR_USER_ID must be distinct from AEGIS_DEVELOPER_ID.');
+  process.exit(1);
+}
+
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function generateAdminJwt(userId = DEVELOPER_ID) {
+function generateControlPlaneJwt(userId = DEVELOPER_ID) {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const payload = Buffer.from(JSON.stringify({
     userId,
+    iss: JWT_ISSUER,
+    aud: JWT_AUDIENCE,
     iat: Math.floor(Date.now() / 1000),
     exp: Math.floor(Date.now() / 1000) + 86400
   })).toString('base64url');
@@ -224,9 +238,14 @@ async function runPhase3Verification() {
   console.log('\n--- Phase 3: Telemetry, IP Jail & Audit Verification ---');
   const results = [];
 
-  // 1. Verify Admin Dashboard Jailed IPs
+  // 1. Verify Admin Dashboard Jailed IPs (requires operator JWT)
   try {
-    const res = await fetch(`${GATEWAY_URL}/api/v1/admin/jailed-ips`);
+    const operatorToken = generateControlPlaneJwt(OPERATOR_USER_ID);
+    const res = await fetch(`${GATEWAY_URL}/api/v1/admin/jailed-ips`, {
+      headers: {
+        Authorization: `Bearer ${operatorToken}`,
+      },
+    });
     const data = await res.json();
     const isJailed = data.jailedIps?.some((item) => item.ip === '198.51.100.40' && item.ttl > 0);
     const jailTtl = data.jailedIps?.find((item) => item.ip === '198.51.100.40')?.ttl;
@@ -252,10 +271,10 @@ async function runPhase3Verification() {
 
   // 3. Verify Admin Telemetry API
   try {
-    const adminToken = generateAdminJwt();
+    const tenantToken = generateControlPlaneJwt(DEVELOPER_ID);
     const res = await fetch(`${GATEWAY_URL}/api/v1/analytics/telemetry`, {
       headers: {
-        Authorization: `Bearer ${adminToken}`,
+        Authorization: `Bearer ${tenantToken}`,
         'x-project-id': PROJECT_ID,
       },
     });
@@ -284,7 +303,7 @@ async function main() {
   console.log('========================================================================');
   console.log('🛡️  AegisGate Multi-Tenant Concurrency & Security Exploit Verification');
   console.log(`🎯 Gateway Target: ${GATEWAY_URL}`);
-  console.log(`🔑 Active Tenant Key: ${API_KEY.slice(0, 16)}...`);
+  console.log(`🔑 Active Tenant Key: [REDACTED]`);
   console.log('========================================================================\n');
 
   // Start fast local upstream server on port 5000
@@ -299,21 +318,26 @@ async function main() {
   await new Promise((resolve) => upstreamServer.listen(UPSTREAM_PORT, '0.0.0.0', resolve));
   console.log(`⚡ Dedicated Mock Upstream Server online on port ${UPSTREAM_PORT} (0.0.0.0)`);
 
-  // Pre-test: Clean any previous jail state for test IPs
+  // Pre-test: Clean any previous jail state for test IPs (requires operator JWT)
   try {
+    const operatorToken = generateControlPlaneJwt(OPERATOR_USER_ID);
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${operatorToken}`,
+    };
     await fetch(`${GATEWAY_URL}/api/v1/admin/unban`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ ip: '198.51.100.40' }),
     });
     await fetch(`${GATEWAY_URL}/api/v1/admin/unban`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ ip: '198.51.100.30' }),
     });
     await fetch(`${GATEWAY_URL}/api/v1/admin/unban`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({ ip: '198.51.100.10' }),
     });
   } catch (_) {}

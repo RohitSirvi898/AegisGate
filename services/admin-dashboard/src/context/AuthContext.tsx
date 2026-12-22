@@ -56,12 +56,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = (newToken: string, newUser?: User | null, initialProjectId?: string | null) => {
     try {
+      // Remove any legacy persisted project secrets or sessionStorage tokens
+      localStorage.removeItem('aegis_projects');
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('aegis_token');
+      }
       localStorage.setItem('aegis_token', newToken);
       if (newUser) {
         localStorage.setItem('aegis_user', JSON.stringify(newUser));
       }
       if (initialProjectId) {
         localStorage.setItem('aegis_active_project_id', initialProjectId);
+      } else {
+        localStorage.removeItem('aegis_active_project_id');
       }
     } catch (e) {
       console.warn('Failed to write auth to localStorage:', e);
@@ -69,9 +76,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     setToken(newToken);
     if (newUser !== undefined) setUser(newUser);
-    if (initialProjectId !== undefined && initialProjectId !== null) {
-      setActiveProjectIdState(initialProjectId);
-    }
+    setActiveProjectIdState(initialProjectId ?? null);
   };
 
   const logout = () => {
@@ -80,8 +85,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStorage.removeItem('aegis_user');
       localStorage.removeItem('aegis_active_project_id');
       localStorage.removeItem('aegis_projects');
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('aegis_token');
+      }
     } catch (e) {
-      console.warn('Failed to clear auth from localStorage:', e);
+      console.warn('Failed to clear auth from storage:', e);
     }
     setToken(null);
     setUser(null);

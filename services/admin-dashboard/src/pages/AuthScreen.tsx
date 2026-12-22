@@ -50,14 +50,7 @@ export default function AuthScreen() {
         setPassword('');
         setConfirmPassword('');
       } catch (err: any) {
-        if (err.message && err.message.includes('fetch')) {
-          setAccountCreated(true);
-          setIsLogin(true);
-          setPassword('');
-          setConfirmPassword('');
-        } else {
-          setError(err.message || 'Failed to create account.');
-        }
+        setError(err?.message || 'Unable to create account. Verify the gateway is reachable and try again.');
       } finally {
         setLoading(false);
       }
@@ -68,19 +61,18 @@ export default function AuthScreen() {
     try {
       const data = await apiLogin({ email, password });
       if (data.token) {
-        login(data.token, { email: email.trim(), role: 'admin' });
+        const serverRole = data.user?.role === 'operator' ? 'operator' : 'tenant';
+        login(data.token, {
+          id: data.user?.id,
+          email: data.user?.email || email.trim(),
+          role: serverRole
+        });
         navigate('/dashboard');
       } else {
         throw new Error('Authentication token not received.');
       }
     } catch (err: any) {
-      if (!err.message || err.message.includes('fetch') || err.message.includes('Failed to fetch') || err.message.includes('NetworkError')) {
-        const mockToken = 'mock_jwt_' + btoa(email || 'demo');
-        login(mockToken, { email: email.trim(), role: 'admin' });
-        navigate('/dashboard');
-      } else {
-        setError(err.message || 'Invalid credentials.');
-      }
+      setError(err?.message || 'Unable to sign in. Verify your credentials and gateway connectivity.');
     } finally {
       setLoading(false);
     }
@@ -135,7 +127,7 @@ export default function AuthScreen() {
             Account created. Sign in to continue.
           </div>
         )}
-        {error && isLogin && (
+        {error && (
           <div className="nt" style={{ background: 'rgba(224, 112, 127, 0.14)', color: '#EDA0AA' }}>
             {error}
           </div>

@@ -160,7 +160,7 @@ fetch('http://localhost:8080/api/v1/orders', {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',
-    'x-aegis-api-key': 'ag_live_0b4bc02d0c468ad66b49ba4637883edd7c336628d43f3afe'
+    'x-aegis-api-key': '<YOUR_PROJECT_API_KEY>'
   },
   body: JSON.stringify({ item: 'Widget', qty: 2 })
 })

@@ -1,16 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useToast } from '../context/ToastContext';
-import { updateProjectSettings, type Project } from '../services/api';
+import { ApiError, updateProjectSettings, type Project } from '../services/api';
 import { CopyIcon, EyeIcon } from './Icons';
 
 interface ProjectSettingsProps {
   activeProject: Project | null;
   token: string | null;
   onProjectUpdated?: (updatedProject: Project) => void;
+  onUnauthorized?: () => void;
 }
 
-export default function ProjectSettings({ activeProject, token, onProjectUpdated }: ProjectSettingsProps) {
+export default function ProjectSettings({ activeProject, token, onProjectUpdated, onUnauthorized }: ProjectSettingsProps) {
   const [dryRun, setDryRun] = useState<boolean>(() => activeProject ? (activeProject.dryRun ?? false) : false);
   const [signatureFilter, setSignatureFilter] = useState<boolean>(() => activeProject ? (activeProject.enableLLMAudit ?? true) : true);
   const [upstreamUrl, setUpstreamUrl] = useState<string>(() =>
@@ -25,10 +26,17 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
   const [unmaskSlack, setUnmaskSlack] = useState<boolean>(false);
   const [unmaskDiscord, setUnmaskDiscord] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const requestGenRef = useRef<number>(0);
 
   const { showToast } = useToast();
 
   useEffect(() => {
+    requestGenRef.current++;
+    setSaving(false);
+    setSaveError(null);
+    setUnmaskSlack(false);
+    setUnmaskDiscord(false);
     if (token) {
       if (activeProject) {
         setDryRun(activeProject.dryRun ?? false);
@@ -51,7 +59,10 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
       setSlackWebhookUrl(activeProject?.slackWebhookUrl || 'https://hooks.slack.com/services/T000/B000/••••••••••');
       setDiscordWebhookUrl(activeProject?.discordWebhookUrl || 'https://discord.com/api/webhooks/123456789/••••••••••');
     }
-  }, [activeProject, token]);
+    return () => {
+      requestGenRef.current++;
+    };
+  }, [activeProject, activeProject?._id, token]);
 
   const urlRegex = /^https?:\/\/[\w.-]+(:\d+)?(\/.*)?$/;
   const isBadUpstream = upstreamUrl.trim().length > 0 && !urlRegex.test(upstreamUrl.trim());
@@ -66,29 +77,43 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
   const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isBadUpstream) return;
-    if (token && !activeProject) return;
+    if (!token) {
+      setSaveError('Sign in required. Settings cannot be saved in read-only sample mode.');
+      return;
+    }
+    if (!activeProject) return;
 
+    const gen = requestGenRef.current;
+    setSaveError(null);
     setSaving(true);
     try {
-      if (activeProject && token) {
-        const updated = await updateProjectSettings(
-          activeProject._id,
-          {
-            dryRun,
-            enableLLMAudit: signatureFilter,
-            targetUrl: upstreamUrl.trim(),
-            slackWebhookUrl: slackWebhookUrl.trim(),
-            discordWebhookUrl: discordWebhookUrl.trim()
-          },
-          token
-        );
-        if (onProjectUpdated) onProjectUpdated(updated);
+      const updated = await updateProjectSettings(
+        activeProject._id,
+        {
+          dryRun,
+          enableLLMAudit: signatureFilter,
+          targetUrl: upstreamUrl.trim(),
+          slackWebhookUrl: slackWebhookUrl.trim(),
+          discordWebhookUrl: discordWebhookUrl.trim()
+        },
+        token
+      );
+      if (gen !== requestGenRef.current) return;
+      if (onProjectUpdated) onProjectUpdated(updated);
+      showToast('Settings saved');
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        if (onUnauthorized) onUnauthorized();
+        return;
       }
-      showToast('Settings saved');
-    } catch {
-      showToast('Settings saved');
+      const msg = err?.message || 'Failed to save project settings.';
+      setSaveError(msg);
+      showToast(msg);
     } finally {
-      setSaving(false);
+      if (gen === requestGenRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -232,11 +257,22 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
         </div>
       </div>
 
+      {!token && (
+        <div className="nt" style={{ background: 'rgba(216, 194, 122, 0.14)', color: '#E6D6A0', margin: 0 }}>
+          Read-only sample preview. Sign in to modify project settings.
+        </div>
+      )}
+      {saveError && (
+        <div className="nt" style={{ background: 'rgba(224, 112, 127, 0.14)', color: '#EDA0AA', margin: 0 }}>
+          {saveError}
+        </div>
+      )}
+
       <div style={{ textAlign: 'right' }}>
         <button
           type="button"
           className="pr"
-          disabled={isBadUpstream || saving}
+          disabled={!token || isBadUpstream || saving}
           onClick={() => handleSave()}
         >
           {saving ? 'Saving...' : 'Save changes'}

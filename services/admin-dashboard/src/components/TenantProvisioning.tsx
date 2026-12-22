@@ -1,19 +1,34 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { useToast } from '../context/ToastContext';
-import { createProject, type Project } from '../services/api';
+import { ApiError, createProject, type Project } from '../services/api';
 import { WarningIcon } from './Icons';
 
 interface TenantProvisioningProps {
   token: string | null;
   onProjectCreated?: (project: Project) => void;
+  onUnauthorized?: () => void;
 }
 
-export default function TenantProvisioning({ token, onProjectCreated }: TenantProvisioningProps) {
+export default function TenantProvisioning({ token, onProjectCreated, onUnauthorized }: TenantProvisioningProps) {
   const [projectName, setProjectName] = useState('');
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [provisioned, setProvisioned] = useState<{ _id: string; projectName: string; apiKey: string } | null>(null);
+  const sessionGenRef = useRef<number>(0);
   const { showToast } = useToast();
+
+  // Clear provisioned secret and form state on session/auth changes or unmount
+  useEffect(() => {
+    sessionGenRef.current++;
+    setProvisioned(null);
+    setError(null);
+    setProjectName('');
+    setLoading(false);
+    return () => {
+      sessionGenRef.current++;
+    };
+  }, [token]);
 
   const handleCopy = (text: string) => {
     navigator.clipboard?.writeText(text);
@@ -23,54 +38,37 @@ export default function TenantProvisioning({ token, onProjectCreated }: TenantPr
   const handleGenerateKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projectName.trim()) return;
+    if (!token) {
+      setError('Sign in required. Provisioning is disabled in read-only sample mode.');
+      return;
+    }
 
+    const gen = sessionGenRef.current;
+    setError(null);
     setLoading(true);
     try {
-      if (token) {
-        const newProj = await createProject({ name: projectName.trim(), projectName: projectName.trim() }, token);
-        setProvisioned({
-          _id: newProj._id,
-          projectName: newProj.projectName,
-          apiKey: newProj.apiKey
-        });
-        if (onProjectCreated) onProjectCreated(newProj);
-      } else {
-        const mockProj: Project = {
-          _id: '6ac2393879e7eaec' + Math.random().toString(16).slice(2, 10),
-          projectName: projectName.trim(),
-          apiKey: 'ag_live_' + Math.random().toString(36).substring(2) + Math.random().toString(36).substring(2),
-          dryRun: false,
-          enableLLMAudit: true,
-          slackWebhookUrl: '',
-          discordWebhookUrl: ''
-        };
-        setProvisioned({
-          _id: mockProj._id,
-          projectName: mockProj.projectName,
-          apiKey: mockProj.apiKey
-        });
-        if (onProjectCreated) onProjectCreated(mockProj);
-      }
-    } catch {
-      const mockId = '6ac2393879e7eaec68377b1c';
-      const mockKey = 'ag_live_7Hq2Zx9Kc4Vb1Nm8Lw3Rt6Yd0Fa5Sj2Pe9Uo4Gh';
-      const fallbackProj: Project = {
-        _id: mockId,
-        projectName: projectName.trim(),
-        apiKey: mockKey,
-        dryRun: false,
-        enableLLMAudit: true,
-        slackWebhookUrl: '',
-        discordWebhookUrl: ''
-      };
+      const newProj = await createProject({ name: projectName.trim(), projectName: projectName.trim() }, token);
+      if (gen !== sessionGenRef.current) return;
       setProvisioned({
-        _id: mockId,
-        projectName: projectName.trim(),
-        apiKey: mockKey
+        _id: newProj._id,
+        projectName: newProj.projectName,
+        apiKey: newProj.apiKey
       });
-      if (onProjectCreated) onProjectCreated(fallbackProj);
+      if (onProjectCreated) onProjectCreated(newProj);
+    } catch (err: any) {
+      if (gen !== sessionGenRef.current) return;
+      setProvisioned(null);
+      if (err instanceof ApiError && err.status === 401) {
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      const message = err?.message || 'Failed to provision project. Please try again.';
+      setError(message);
+      showToast(message);
     } finally {
-      setLoading(false);
+      if (gen === sessionGenRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -85,6 +83,16 @@ export default function TenantProvisioning({ token, onProjectCreated }: TenantPr
 
       <div className="card">
         <div className="ct" style={{ marginBottom: '16px' }}>New project</div>
+        {!token && (
+          <div className="nt" style={{ background: 'rgba(216, 194, 122, 0.14)', color: '#E6D6A0', marginBottom: '16px' }}>
+            Read-only sample preview. Sign in to provision a real project and API key.
+          </div>
+        )}
+        {error && (
+          <div className="nt" style={{ background: 'rgba(224, 112, 127, 0.14)', color: '#EDA0AA', marginBottom: '16px' }}>
+            {error}
+          </div>
+        )}
         <form onSubmit={handleGenerateKey}>
           <label>Project name</label>
           <div className="fld" style={{ marginBottom: '16px' }}>
@@ -92,12 +100,13 @@ export default function TenantProvisioning({ token, onProjectCreated }: TenantPr
               placeholder="e.g. Production payment portal"
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
+              disabled={!token || loading}
             />
           </div>
           <button
             type="submit"
             className="pr"
-            disabled={!projectName.trim() || loading}
+            disabled={!token || !projectName.trim() || loading}
           >
             {loading ? 'Generating...' : 'Generate API key'}
           </button>

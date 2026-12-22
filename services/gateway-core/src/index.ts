@@ -1,18 +1,21 @@
+import './config/env.js';
+
 import http, { ServerResponse } from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import cors from 'cors';
-import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createProxyMiddleware, fixRequestBody, type Options } from 'http-proxy-middleware';
+import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware';
 import mongoose from 'mongoose';
 
+import { getJwtConfig } from './config/env.js';
 import { initQueue } from './config/queue.js';
 import { redisClient } from './config/redis.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
 import {
   createCircuitBreakerMiddleware,
-  extractOrigin,
   handleProxyError,
   UPSTREAM_TIMEOUT_MS
 } from './middleware/circuitBreaker.js';
@@ -28,16 +31,17 @@ import { projectsRouter } from './routes/projects.js';
 import { usersRouter } from './routes/users.js';
 import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './utils/errors.js';
 import { getClientIp } from './utils/ip.js';
-import { getSsrfSafeAgent, ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
+import { ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
 import { latencyTracker } from './utils/latencyTracker.js';
+import { CONTROL_PLANE_PREFIXES } from './utils/routes.js';
 
-dotenv.config();
-
-const app = express();
 const PORT = process.env.PORT || 8080;
 
 http.globalAgent = ssrfHttpAgent;
 https.globalAgent = ssrfHttpsAgent;
+
+export function createApp(): express.Express {
+  const app = express();
 
 app.use((req: Request, res: Response, next: NextFunction): void => {
   const startHr = process.hrtime.bigint();
@@ -95,58 +99,32 @@ app.use('/api/v1/analytics', analyticsRouter);
 app.use('/api/v1/users', usersRouter);
 app.use('/api/v1/admin', adminRouter);
 
-const routesConfig = [
-  {
-    path: '/api/v1/users',
-    target: 'http://httpbin.org/anything/users',
-    roles: ['admin', 'developer', 'user']
-  },
-  {
-    path: '/api/v1/payments',
-    target: 'http://httpbin.org/anything/payments',
-    roles: ['admin']
-  }
-];
-
-routesConfig.forEach(({ path, target, roles }) => {
-  if (path === '/api/v1/users') {
-    return;
-  }
-
-  const origin = extractOrigin(target);
-
-  const proxyOptions: Options = {
-    target,
-    changeOrigin: true,
-    agent: getSsrfSafeAgent(target),
-    timeout: UPSTREAM_TIMEOUT_MS,
-    proxyTimeout: UPSTREAM_TIMEOUT_MS,
-    pathRewrite: { [`^${path}`]: '' },
-    on: {
-      error: (err, req, res) => {
-        handleProxyError(err, req as Request, res as ServerResponse, origin || undefined);
-      },
-      proxyReq: (proxyReq, req, _res) => {
-        proxyReq.setHeader('X-Request-Id', (req as any).requestId || getOrSetRequestId(req as Request));
-        proxyReq.setHeader('X-Shielded-By', 'AegisGate-Core');
-        fixRequestBody(proxyReq, req);
-      }
-    }
-  };
-
-  app.use(
-    path,
-    (req: Request, _res: Response, next: NextFunction) => {
-      (req as any).targetUrl = target;
-      next();
-    },
-    authenticateAndAuthorize(roles),
-    securityFilter,
-    createResponseCacheMiddleware(),
-    createCircuitBreakerMiddleware(),
-    createProxyMiddleware(proxyOptions)
-  );
+// Reserve control-plane namespaces so unmatched routes never fall through to the tenant proxy
+app.use([...CONTROL_PLANE_PREFIXES], (req: Request, res: Response): void => {
+  const requestId = getOrSetRequestId(req, res);
+  res.status(404).json({
+    error: 'not_found',
+    requestId
+  });
 });
+
+// Legacy demo routes: strictly local stubs (never forward control-plane JWT, cookies,
+// API keys, or identity headers to any external target).
+// /api/v1/users permits authenticated operator & tenant.
+// /api/v1/payments permits operator role only (tenants are denied with 403).
+app.all(
+  '/api/v1/payments',
+  authenticateAndAuthorize(['operator']),
+  securityFilter,
+  (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'success',
+      demo: true,
+      message: 'Legacy payments demo stub (external proxy disabled).',
+      data: []
+    });
+  }
+);
 
 // Resolves tenant configuration by API key with Redis caching and SSRF validation
 const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -290,22 +268,47 @@ app.use((req: Request, res: Response): void => {
   });
 });
 
-app.listen(PORT, async () => {
-  console.log(`=================================================`);
-  console.log(`🛡️  AegisGate Core Proxy Server running on port: ${PORT}`);
-  console.log(`🔐 Dynamic SaaS Multi-Tenant Routing & Edge Auth Engaged`);
-  console.log(`⚡ PRD v2.1 Hardened Pipeline Active`);
-  console.log(`=================================================`);
+return app;
+}
 
-  const MONGO_URI = process.env.MONGO_URI || '';
-  if (MONGO_URI) {
-    try {
-      await mongoose.connect(MONGO_URI);
-      console.log('💾 Connected to MongoDB dedicated AegisGate database.');
-    } catch (err: any) {
-      console.error('❌ Failed to connect to MongoDB in Gateway Core:', err.message);
+export async function startServer(): Promise<http.Server> {
+  // Validate critical configuration before binding the listener (fails fast on missing/default JWT_SECRET)
+  getJwtConfig();
+
+  const app = createApp();
+  return app.listen(PORT, async () => {
+    console.log(`=================================================`);
+    console.log(`🛡️  AegisGate Core Proxy Server running on port: ${PORT}`);
+    console.log(`🔐 Dynamic SaaS Multi-Tenant Routing & Edge Auth Engaged`);
+    console.log(`⚡ PRD v2.1 Hardened Pipeline Active`);
+    console.log(`=================================================`);
+
+    const MONGO_URI = process.env.MONGO_URI || '';
+    if (MONGO_URI) {
+      try {
+        await mongoose.connect(MONGO_URI);
+        console.log('💾 Connected to MongoDB dedicated AegisGate database.');
+      } catch (err: any) {
+        console.error('❌ Failed to connect to MongoDB in Gateway Core:', err.message);
+      }
     }
-  }
 
-  await initQueue();
-});
+    await initQueue();
+  });
+}
+
+const isDirectExecution = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectExecution) {
+  startServer().catch((err: any) => {
+    console.error(err?.message || 'FATAL: Gateway failed to start.');
+    process.exit(1);
+  });
+}

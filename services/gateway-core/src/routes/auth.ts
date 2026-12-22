@@ -1,15 +1,14 @@
 import bcrypt from 'bcryptjs';
 import { Router, type Request, type Response } from 'express';
-import jwt from 'jsonwebtoken';
 
-import { UserModel } from '../models/User.js';
+import { normalizeUserRole, UserModel } from '../models/User.js';
+import { signControlPlaneToken } from '../utils/jwt.js';
 
 const authRouter = Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'aegis_fallback_jwt_secret_key_123';
 
 authRouter.post('/register', async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body ?? {};
     if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({
         error: 'Bad Request',
@@ -18,6 +17,12 @@ authRouter.post('/register', async (req: Request, res: Response) => {
     }
 
     const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || !password.length) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: 'Email and password must not be empty.'
+      });
+    }
 
     const existingUser = await UserModel.findOne({ email: trimmedEmail });
     if (existingUser) {
@@ -29,14 +34,18 @@ authRouter.post('/register', async (req: Request, res: Response) => {
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
+    // Public registration always creates a tenant; any caller-supplied role is ignored.
     const newUser = new UserModel({
       email: trimmedEmail,
-      password: hashedPassword
+      password: hashedPassword,
+      role: 'tenant'
     });
 
     await newUser.save();
 
-    const token = jwt.sign({ userId: String(newUser._id) }, JWT_SECRET, { expiresIn: '24h' });
+    const userId = String(newUser._id);
+    const token = signControlPlaneToken(userId);
+    const role = normalizeUserRole(newUser.role);
 
     res.setHeader('Authorization', `Bearer ${token}`);
     res.setHeader('x-auth-token', token);
@@ -52,12 +61,23 @@ authRouter.post('/register', async (req: Request, res: Response) => {
       .json({
         success: true,
         message: 'User registered successfully.',
-        token
+        token,
+        user: {
+          id: userId,
+          email: newUser.email,
+          role
+        }
       });
   } catch (err: any) {
-    console.error('❌ Registration Failure:', err.message);
-    return res.status(500).json({
-      error: 'Internal Server Error',
+    if (err?.code === 11000) {
+      return res.status(409).json({
+        error: 'Conflict',
+        message: 'A user with this email address already exists.'
+      });
+    }
+    console.error('❌ Registration Failure:', err?.message || err);
+    return res.status(503).json({
+      error: 'auth_backend_unavailable',
       message: 'Failed to register new user.'
     });
   }
@@ -65,7 +85,7 @@ authRouter.post('/register', async (req: Request, res: Response) => {
 
 authRouter.post('/login', async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body ?? {};
     if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
       return res.status(400).json({
         error: 'Bad Request',
@@ -91,7 +111,9 @@ authRouter.post('/login', async (req: Request, res: Response) => {
       });
     }
 
-    const token = jwt.sign({ userId: String(user._id) }, JWT_SECRET, { expiresIn: '24h' });
+    const userId = String(user._id);
+    const token = signControlPlaneToken(userId);
+    const role = normalizeUserRole(user.role);
 
     res.setHeader('Authorization', `Bearer ${token}`);
     res.setHeader('x-auth-token', token);
@@ -107,12 +129,17 @@ authRouter.post('/login', async (req: Request, res: Response) => {
       .json({
         success: true,
         message: 'User logged in successfully.',
-        token
+        token,
+        user: {
+          id: userId,
+          email: user.email,
+          role
+        }
       });
   } catch (err: any) {
-    console.error('❌ Login Failure:', err.message);
-    return res.status(500).json({
-      error: 'Internal Server Error',
+    console.error('❌ Login Failure:', err?.message || err);
+    return res.status(503).json({
+      error: 'auth_backend_unavailable',
       message: 'Failed to authenticate user.'
     });
   }

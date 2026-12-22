@@ -83,12 +83,12 @@ async function runTests() {
     assert.deepEqual(header, { Authorization: 'Bearer jwt-test-local-token-xyz' });
   });
 
-  await test('getAuthHeader returns Bearer token from sessionStorage when localStorage is empty', () => {
+  await test('getAuthHeader ignores sessionStorage (localStorage is sole token source)', () => {
     mockLocalStorage.clear();
     mockSessionStorage.clear();
     mockSessionStorage.setItem('aegis_token', 'jwt-test-session-token-abc');
     const header = getAuthHeader();
-    assert.deepEqual(header, { Authorization: 'Bearer jwt-test-session-token-abc' });
+    assert.deepEqual(header, {});
   });
 
   await test('getStoredToken retrieves stored token', () => {
@@ -339,6 +339,28 @@ async function runTests() {
     const result = await fetchJailedIps();
     assert.equal(Array.isArray(result), true);
     assert.equal(result.length, 0);
+  });
+
+  await test('unbanClientIp throws typed ApiError with status 401 on unauthorized response', async () => {
+    mockLocalStorage.setItem('aegis_token', 'expired-token');
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+
+    await assert.rejects(
+      () => unbanClientIp('192.168.1.100'),
+      (err: unknown) => err instanceof ApiError && err.status === 401
+    );
+  });
+
+  await test('fetchProjects throws typed ApiError with status 401 on unauthorized response', async () => {
+    mockLocalStorage.setItem('aegis_token', 'expired-token');
+    mockFetchHandler = async () =>
+      new Response(JSON.stringify({ message: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+
+    await assert.rejects(
+      () => fetchProjects(),
+      (err: unknown) => err instanceof ApiError && err.status === 401
+    );
   });
 
   console.log(`\n==================================================`);

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   ApiError,
@@ -39,6 +39,12 @@ export interface PrototypeJailItem {
 
 export type ConnectionStatus = 'connected' | 'online' | 'rate_limited' | 'reconnecting' | 'offline' | 'unauthenticated';
 
+export interface RefetchResult {
+  ok: boolean;
+  partial?: boolean;
+  message?: string;
+}
+
 export const formatJailedIps = (ips: JailedIpRecord[] | unknown): PrototypeJailItem[] => {
   let list: JailedIpRecord[] = [];
   if (Array.isArray(ips)) {
@@ -76,60 +82,116 @@ export const getStoredToken = (): string | null => {
   } catch {
     // Storage access fallback
   }
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      const t = sessionStorage.getItem('aegis_token');
-      if (t) return t;
-    }
-  } catch {
-    // Session access fallback
-  }
   return null;
 };
 
-export const useThreatTelemetry = (activeProjectId: string | null, token: string | null) => {
+const EMPTY_STATS: TelemetryStats = {
+  totalBlocks: 0,
+  criticalCount: 0,
+  highCount: 0,
+  tripwireCount: 0,
+  overhead: undefined
+};
+
+export const useThreatTelemetry = (
+  activeProjectId: string | null,
+  token: string | null,
+  userRole?: string | null,
+  onUnauthorized?: () => void
+) => {
   const [threats, setThreats] = useState<ThreatRecord[]>([]);
-  const [stats, setStats] = useState<TelemetryStats>({
-    totalBlocks: 0,
-    criticalCount: 0,
-    highCount: 0,
-    tripwireCount: 0,
-    overhead: undefined
-  });
+  const [stats, setStats] = useState<TelemetryStats>(EMPTY_STATS);
   const [circuitBreakers, setCircuitBreakers] = useState<CircuitBreakerRecord[]>([]);
   const [jailedList, setJailedList] = useState<PrototypeJailItem[]>([]);
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connected');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('unauthenticated');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [triggerCount, setTriggerCount] = useState<number>(0);
+
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  useEffect(() => {
+    onUnauthorizedRef.current = onUnauthorized;
+  }, [onUnauthorized]);
+
+  const pendingRefetchResolversRef = useRef<Array<(result: RefetchResult) => void>>([]);
+
+  const resolvePendingRefetches = (result: RefetchResult) => {
+    const resolvers = pendingRefetchResolversRef.current;
+    if (resolvers.length === 0) return;
+    pendingRefetchResolversRef.current = [];
+    for (const resolve of resolvers) {
+      resolve(result);
+    }
+  };
+
+  // Settle any pending refresh promises if the hook unmounts mid-flight
+  useEffect(() => {
+    return () => {
+      resolvePendingRefetches({ ok: false, message: 'Component unmounted.' });
+    };
+  }, []);
+
+  // Reset project-scoped telemetry whenever auth token, role, or active project changes
+  useEffect(() => {
+    setThreats([]);
+    setStats(EMPTY_STATS);
+    setError(null);
+    if (!token || userRole !== 'operator') {
+      setCircuitBreakers([]);
+      setJailedList([]);
+    }
+    resolvePendingRefetches({ ok: false, message: 'Session or project changed.' });
+  }, [activeProjectId, token, userRole]);
 
   useEffect(() => {
     let isMounted = true;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     let isFetching = false;
+    let requestGeneration = 0;
+
+    const isOperator = userRole === 'operator';
+
+    const handleUnauthorized = (gen: number) => {
+      if (!isMounted || gen !== requestGeneration) return;
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      setThreats([]);
+      setStats(EMPTY_STATS);
+      setCircuitBreakers([]);
+      setJailedList([]);
+      setConnectionStatus('unauthenticated');
+      setError('Session expired or unauthorized (401). Please sign in.');
+      resolvePendingRefetches({ ok: false, message: 'Session expired (401).' });
+      if (onUnauthorizedRef.current) {
+        onUnauthorizedRef.current();
+      }
+    };
 
     const poll = async () => {
       if (isFetching) return;
 
-      const currentToken = token || getStoredToken();
+      // Context token is the sole authoritative source for live polling (never resurrect from storage).
+      const currentToken = token;
       if (!currentToken) {
         setConnectionStatus('unauthenticated');
         setLoading(false);
-        setJailedList([
-          { ip: '198.51.100.42', timeRemaining: '8m 05s', pct: 80, trigger: 'Rate limit', lastRequest: 'POST /oauth/token' },
-          { ip: '203.0.113.19', timeRemaining: '3m 30s', pct: 35, trigger: 'Rate limit', lastRequest: 'GET /api/v1/invoices' },
-          { ip: '91.198.174.3', timeRemaining: '6m 40s', pct: 65, trigger: 'Signature rule', lastRequest: 'POST /api/v1/auth/login' }
-        ]);
+        setCircuitBreakers([]);
+        setJailedList([]);
+        resolvePendingRefetches({ ok: false, message: 'Sign in required for live telemetry.' });
         return;
       }
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setConnectionStatus('offline');
         setLoading(false);
+        resolvePendingRefetches({ ok: false, message: 'Offline — cannot refresh telemetry.' });
         return;
       }
 
       isFetching = true;
+      const gen = ++requestGeneration;
       let nextDelayMs = 5000;
       let is401Unauthorized = false;
 
@@ -139,11 +201,16 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
             ? fetchTelemetry(activeProjectId, currentToken)
             : Promise.resolve(null);
 
-        const breakersPromise: Promise<CircuitBreakerRecord[]> =
-          fetchCircuitBreakers(currentToken);
+        // Only operators poll global admin endpoints; backend enforces authorization independently.
+        const breakersPromise: Promise<CircuitBreakerRecord[] | null> =
+          isOperator
+            ? fetchCircuitBreakers(currentToken)
+            : Promise.resolve(null);
 
-        const jailedPromise: Promise<JailedIpRecord[]> =
-          fetchJailedIps(currentToken);
+        const jailedPromise: Promise<JailedIpRecord[] | null> =
+          isOperator
+            ? fetchJailedIps(currentToken)
+            : Promise.resolve(null);
 
         const [telemetryResult, breakersResult, jailedResult] = await Promise.allSettled([
           telemetryPromise,
@@ -151,7 +218,7 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
           jailedPromise
         ]);
 
-        if (!isMounted) return;
+        if (!isMounted || gen !== requestGeneration) return;
 
         const results = [telemetryResult, breakersResult, jailedResult];
 
@@ -166,12 +233,7 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
         }
 
         if (is401Unauthorized) {
-          if (timeoutId) {
-            clearTimeout(timeoutId);
-            timeoutId = null;
-          }
-          setConnectionStatus('unauthenticated');
-          setError('Session expired or unauthorized (401). Please sign in.');
+          handleUnauthorized(gen);
           return;
         }
 
@@ -197,14 +259,18 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
         }
 
         if (isRateLimited) {
+          const msg = `Sync paused (rate limited). Resuming in ${retryAfterSec}s...`;
           setConnectionStatus('rate_limited');
-          setError(`Sync paused (rate limited). Resuming in ${retryAfterSec}s...`);
+          setError(msg);
           nextDelayMs = retryAfterSec * 1000;
+          resolvePendingRefetches({ ok: false, message: msg });
           return;
         }
 
-        let anySuccess = false;
-        let anyFailure = false;
+        let telemetrySucceeded = false;
+        let telemetryFailed = false;
+        let adminSucceeded = false;
+        let adminFailed = false;
 
         if (telemetryResult.status === 'fulfilled') {
           if (telemetryResult.value) {
@@ -217,49 +283,68 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
               tripwireCount: data.tripwireCount || data.tripwireBlocks || 0,
               overhead: data.overhead
             });
-            anySuccess = true;
+            telemetrySucceeded = true;
           }
         } else {
-          anyFailure = true;
+          telemetryFailed = true;
         }
 
-        if (breakersResult.status === 'fulfilled') {
-          setCircuitBreakers(breakersResult.value || []);
-          anySuccess = true;
-        } else {
-          anyFailure = true;
+        if (isOperator) {
+          if (breakersResult.status === 'fulfilled') {
+            setCircuitBreakers(breakersResult.value || []);
+            adminSucceeded = true;
+          } else {
+            adminFailed = true;
+          }
+
+          if (jailedResult.status === 'fulfilled') {
+            setJailedList(formatJailedIps(jailedResult.value || []));
+            adminSucceeded = true;
+          } else {
+            adminFailed = true;
+          }
         }
 
-        if (jailedResult.status === 'fulfilled') {
-          setJailedList(formatJailedIps(jailedResult.value || []));
-          anySuccess = true;
-        } else {
-          anyFailure = true;
-        }
+        const anySuccess = telemetrySucceeded || adminSucceeded;
+        const anyFailure = telemetryFailed || adminFailed;
 
-        if (anySuccess) {
+        if (telemetryFailed && adminSucceeded) {
+          const msg = 'Project telemetry failed to refresh (admin data updated).';
+          setConnectionStatus('connected');
+          setError(msg);
+          resolvePendingRefetches({ ok: false, partial: true, message: msg });
+        } else if (anySuccess) {
           setConnectionStatus('connected');
           setError(null);
+          resolvePendingRefetches({ ok: true });
         } else if (anyFailure) {
+          const msg = 'Failed to retrieve telemetry from gateway.';
           setConnectionStatus('reconnecting');
-          setError('Reconnecting...');
+          setError(msg);
+          resolvePendingRefetches({ ok: false, message: msg });
+        } else if (!activeProjectId && !isOperator) {
+          setConnectionStatus('connected');
+          setError(null);
+          resolvePendingRefetches({ ok: false, message: 'No active project selected.' });
         }
       } catch (err: any) {
-        if (!isMounted) return;
+        if (!isMounted || gen !== requestGeneration) return;
         if (err?.status === 401 || err?.message?.includes('401')) {
           is401Unauthorized = true;
-          setConnectionStatus('unauthenticated');
-          setError('Session expired or unauthorized (401). Please sign in.');
+          handleUnauthorized(gen);
           return;
         }
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
           setConnectionStatus('offline');
+          resolvePendingRefetches({ ok: false, message: 'Offline — cannot refresh telemetry.' });
           return;
         }
+        const msg = err?.message || 'Failed to retrieve telemetry.';
         setConnectionStatus('reconnecting');
-        setError('Reconnecting...');
+        setError(msg);
+        resolvePendingRefetches({ ok: false, message: msg });
       } finally {
-        if (isMounted) {
+        if (isMounted && gen === requestGeneration) {
           setLoading(false);
           isFetching = false;
           const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -273,8 +358,7 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
     };
 
     const handleOnline = () => {
-      const currentToken = token || getStoredToken();
-      if (!currentToken) {
+      if (!token) {
         setConnectionStatus('unauthenticated');
         return;
       }
@@ -304,6 +388,7 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
 
     return () => {
       isMounted = false;
+      requestGeneration++;
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
@@ -313,11 +398,17 @@ export const useThreatTelemetry = (activeProjectId: string | null, token: string
         timeoutId = null;
       }
     };
-  }, [activeProjectId, token, triggerCount]);
+  }, [activeProjectId, token, userRole, triggerCount]);
 
-  const refetch = async () => {
-    setTriggerCount((prev) => prev + 1);
-  };
+  const refetch = useCallback((): Promise<RefetchResult> => {
+    if (!token) {
+      return Promise.resolve({ ok: false, message: 'Sign in required for live telemetry.' });
+    }
+    return new Promise<RefetchResult>((resolve) => {
+      pendingRefetchResolversRef.current.push(resolve);
+      setTriggerCount((prev) => prev + 1);
+    });
+  }, [token]);
 
   return {
     threats,

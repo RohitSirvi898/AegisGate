@@ -10,3 +10,5 @@ __pycache__/
 *.pyo
 *.pyd
 *docs
+changes.diff
+changes.redacted.diff

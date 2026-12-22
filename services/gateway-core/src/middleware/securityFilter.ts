@@ -4,6 +4,7 @@ import { publishThreatLog } from '../config/queue.js';
 import { redisClient } from '../config/redis.js';
 import { sendGatewayError } from '../utils/errors.js';
 import { getClientIp } from '../utils/ip.js';
+import { isAdminPath, isAnalyticsPath } from '../utils/routes.js';
 import { recordAbuseEvent } from './ipJail.js';
 
 // Regex tripwire patterns detecting signature SQL injection and XSS exploit vectors
@@ -17,12 +18,8 @@ const THREAT_PATTERNS: { name: string; regex: RegExp }[] = [
 ];
 
 export const securityFilter = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  if (
-    req.path.startsWith('/api/v1/admin') ||
-    req.path.startsWith('/api/v1/analytics') ||
-    req.originalUrl?.startsWith('/api/v1/admin') ||
-    req.originalUrl?.startsWith('/api/v1/analytics')
-  ) {
+  const targetPath = req.path || req.originalUrl || '';
+  if (isAdminPath(targetPath) || isAnalyticsPath(targetPath)) {
     return next();
   }
 

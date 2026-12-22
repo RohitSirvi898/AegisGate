@@ -5,7 +5,8 @@ import { securityFilter } from '../middleware/securityFilter.js';
 
 const usersRouter = Router();
 
-usersRouter.all('/', authenticateAndAuthorize(['admin', 'developer', 'user']), securityFilter, (_req, res) => {
+// Legacy demo route: allows authenticated tenants and operators without granting operator privilege.
+usersRouter.all('/', authenticateAndAuthorize(['operator', 'tenant']), securityFilter, (_req, res) => {
   const userData = { status: 'success', data: [] };
   return res.status(200).json(userData);
 });
