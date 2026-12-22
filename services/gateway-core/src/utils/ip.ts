@@ -36,6 +36,7 @@ export function parseIpv4(ip: string): number | null {
   for (let i = 0; i < 4; i++) {
     const part = parts[i];
     if (!part || !/^\d+$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null; // Reject ambiguous octal literals
     const octet = parseInt(part, 10);
     if (octet < 0 || octet > 255) return null;
     num = (num << 8) | octet;
@@ -45,6 +46,10 @@ export function parseIpv4(ip: string): number | null {
 
 export function parseIpv6(ipStr: string): number[] | null {
   let clean = cleanIpString(ipStr);
+
+  if (clean.includes('%')) {
+    return null; // Reject zone identifiers
+  }
 
   if (clean.match(/^::ffff:\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/i)) {
     return null;
@@ -112,25 +117,56 @@ function ipv6ToBigInt(hextets: number[]): bigint {
 }
 
 function isIpv4InCidr(ipInt: number, cidrIpInt: number, prefixLen: number): boolean {
-  if (prefixLen <= 0) return true;
-  if (prefixLen > 32) return false;
+  if (prefixLen < 0 || prefixLen > 32) return false;
+  if (prefixLen === 0) return true;
   const mask = prefixLen === 32 ? 0xffffffff : (~((1 << (32 - prefixLen)) - 1)) >>> 0;
   return ((ipInt & mask) >>> 0) === ((cidrIpInt & mask) >>> 0);
 }
 
 function isIpv6InCidr(ipBigInt: bigint, cidrBigInt: bigint, prefixLen: number): boolean {
-  if (prefixLen <= 0) return true;
-  if (prefixLen > 128) return false;
+  if (prefixLen < 0 || prefixLen > 128) return false;
+  if (prefixLen === 0) return true;
   const shift = 128n - BigInt(prefixLen);
   const mask = ((1n << 128n) - 1n) ^ ((1n << shift) - 1n);
   return (ipBigInt & mask) === (cidrBigInt & mask);
+}
+
+export function isValidCidr(cidrStr: string): boolean {
+  const trimmed = cidrStr.trim();
+  if (!trimmed) return false;
+  const parts = trimmed.split('/');
+  if (parts.length > 2) return false;
+
+  const base = cleanIpString(parts[0] || '');
+  const prefixStr = parts[1];
+
+  const v4 = parseIpv4(base);
+  if (v4 !== null) {
+    if (prefixStr === undefined) return true;
+    if (!/^\d+$/.test(prefixStr)) return false;
+    const len = parseInt(prefixStr, 10);
+    return len >= 0 && len <= 32;
+  }
+
+  const v6 = parseIpv6(base);
+  if (v6 !== null) {
+    if (prefixStr === undefined) return true;
+    if (!/^\d+$/.test(prefixStr)) return false;
+    const len = parseInt(prefixStr, 10);
+    return len >= 0 && len <= 128;
+  }
+
+  return false;
 }
 
 export function isIpInCidr(ipStr: string, cidrStr: string): boolean {
   const cleanIp = cleanIpString(ipStr);
   const trimmedCidr = cidrStr.trim();
 
-  const [cidrBase, prefixStr] = trimmedCidr.split('/');
+  const parts = trimmedCidr.split('/');
+  if (parts.length > 2) return false;
+  const cidrBase = parts[0];
+  const prefixStr = parts[1];
   if (!cidrBase) return false;
 
   const cleanCidrBase = cleanIpString(cidrBase);
@@ -139,8 +175,8 @@ export function isIpInCidr(ipStr: string, cidrStr: string): boolean {
   const cidrBaseInt = parseIpv4(cleanCidrBase);
 
   if (ipInt !== null && cidrBaseInt !== null) {
+    if (prefixStr !== undefined && !/^\d+$/.test(prefixStr)) return false;
     const prefixLen = prefixStr !== undefined ? parseInt(prefixStr, 10) : 32;
-    if (isNaN(prefixLen)) return false;
     return isIpv4InCidr(ipInt, cidrBaseInt, prefixLen);
   }
 
@@ -148,8 +184,8 @@ export function isIpInCidr(ipStr: string, cidrStr: string): boolean {
   const cidrHextets = parseIpv6(cleanCidrBase);
 
   if (ipHextets !== null && cidrHextets !== null) {
+    if (prefixStr !== undefined && !/^\d+$/.test(prefixStr)) return false;
     const prefixLen = prefixStr !== undefined ? parseInt(prefixStr, 10) : 128;
-    if (isNaN(prefixLen)) return false;
     return isIpv6InCidr(ipv6ToBigInt(ipHextets), ipv6ToBigInt(cidrHextets), prefixLen);
   }
 
@@ -179,27 +215,36 @@ export function normalizeClientIp(ipStr: string): string {
   return clean;
 }
 
+/**
+ * Returns only syntactically valid configured trusted proxy CIDRs.
+ * Defaults to an empty list (direct connections only; never trusts private ranges by default).
+ */
 export function getTrustedProxyCidrs(): string[] {
   const raw = process.env.TRUSTED_PROXY_CIDRS || '';
   return raw
     .split(',')
     .map(c => c.trim())
-    .filter(c => c.length > 0);
+    .filter(c => c.length > 0 && isValidCidr(c));
 }
 
-export function getClientIp(req: Request): string {
+/**
+ * Derives the canonical FULL client IP address (without IPv6 /64 truncation).
+ * Honors X-Forwarded-For right-to-left ONLY when socket.remoteAddress is inside TRUSTED_PROXY_CIDRS.
+ * Malformed forwarded candidates are never accepted as client identity.
+ */
+export function getClientIpFull(req: Request): string {
   const rawSocketIp = req.socket?.remoteAddress || '127.0.0.1';
   const socketIp = cleanIpString(rawSocketIp);
+  const safeSocketIp = net.isIP(socketIp) !== 0 ? socketIp : '127.0.0.1';
 
   const trustedCidrs = getTrustedProxyCidrs();
-
-  if (trustedCidrs.length === 0 || !isIpInCidrList(socketIp, trustedCidrs)) {
-    return normalizeClientIp(socketIp);
+  if (trustedCidrs.length === 0 || !isIpInCidrList(safeSocketIp, trustedCidrs)) {
+    return safeSocketIp;
   }
 
   const rawXff = req.headers['x-forwarded-for'];
   if (!rawXff) {
-    return normalizeClientIp(socketIp);
+    return safeSocketIp;
   }
 
   const xffStr = Array.isArray(rawXff) ? rawXff.join(',') : rawXff;
@@ -209,17 +254,29 @@ export function getClientIp(req: Request): string {
     .filter(p => p.length > 0);
 
   if (parts.length === 0) {
-    return normalizeClientIp(socketIp);
+    return safeSocketIp;
   }
 
+  let lastValidTrustedIp: string | null = null;
   for (let i = parts.length - 1; i >= 0; i--) {
     const candidate = parts[i]!;
+    if (net.isIP(candidate) === 0 || candidate.includes('%')) {
+      // Stop immediately at malformed candidate; trust only last valid peer before it
+      return lastValidTrustedIp || safeSocketIp;
+    }
     if (isIpInCidrList(candidate, trustedCidrs)) {
+      lastValidTrustedIp = candidate;
       continue;
     }
-    return normalizeClientIp(candidate);
+    return candidate;
   }
 
-  const leftmost = parts[0]!;
-  return normalizeClientIp(leftmost);
+  return lastValidTrustedIp || safeSocketIp;
+}
+
+/**
+ * Derives the normalized client IP for rate-limit and jail keys (IPv6 truncated to /64).
+ */
+export function getClientIp(req: Request): string {
+  return normalizeClientIp(getClientIpFull(req));
 }

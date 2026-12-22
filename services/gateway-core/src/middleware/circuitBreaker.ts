@@ -4,7 +4,7 @@ import https from 'node:https';
 import type { NextFunction, Request, Response } from 'express';
 
 import { sendGatewayError } from '../utils/errors.js';
-import { getSsrfSafeAgent } from '../utils/ssrf.js';
+import { getSsrfSafeAgent, validateTargetUrl } from '../utils/ssrf.js';
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
 
@@ -70,23 +70,109 @@ export function recordUpstreamFailure(origin: string): void {
   }
 }
 
-export function launchSyntheticHealthProbe(origin: string, healthCheckPath?: string): void {
+const MAX_PROBE_RESPONSE_BYTES = 16 * 1024;
+
+export interface SyntheticProbeOptions {
+  agent?: http.Agent | https.Agent;
+  skipPolicyValidation?: boolean;
+}
+
+export function launchSyntheticHealthProbe(
+  origin: string,
+  healthCheckPath?: string,
+  probeOptions?: SyntheticProbeOptions
+): void {
   const breaker = getOrCreateCircuitBreaker(origin);
-  const probePath = healthCheckPath && healthCheckPath.startsWith('/') ? healthCheckPath : '/';
+  const rawPath = healthCheckPath === undefined ? '/' : healthCheckPath;
+  // Reject invalid, non-leading-slash, control-char, backslash, or authority-changing probe paths
+  if (
+    typeof rawPath !== 'string' ||
+    !rawPath.startsWith('/') ||
+    rawPath.startsWith('//') ||
+    rawPath.includes('\\') ||
+    /[\x00-\x1f\x7f\s]/.test(rawPath)
+  ) {
+    breaker.state = 'OPEN';
+    breaker.lastStateChange = Date.now();
+    breaker.probeInFlight = false;
+    console.warn(`❌ [Circuit Breaker] Probe rejected invalid path for origin '${origin}'.`);
+    return;
+  }
+  const probePath = rawPath;
   const probeUrl = `${origin}${probePath}`;
 
-  const isHttps = origin.startsWith('https:');
+  let parsedOrigin: URL;
+  let parsedProbe: URL;
+  try {
+    parsedOrigin = new URL(origin);
+    parsedProbe = new URL(probeUrl);
+  } catch {
+    breaker.state = 'OPEN';
+    breaker.lastStateChange = Date.now();
+    breaker.probeInFlight = false;
+    return;
+  }
+
+  if (parsedProbe.origin !== parsedOrigin.origin) {
+    breaker.state = 'OPEN';
+    breaker.lastStateChange = Date.now();
+    breaker.probeInFlight = false;
+    return;
+  }
+
+  if (!probeOptions?.skipPolicyValidation) {
+    const check = validateTargetUrl(probeUrl);
+    if (!check.valid) {
+      breaker.state = 'OPEN';
+      breaker.lastStateChange = Date.now();
+      breaker.probeInFlight = false;
+      console.warn(`❌ [Circuit Breaker] Probe rejected by SSRF policy: ${check.reason}`);
+      return;
+    }
+  }
+
+  const isHttps = parsedProbe.protocol === 'https:';
   const requestModule = isHttps ? https : http;
-  const agent = getSsrfSafeAgent(origin);
+  const agent = probeOptions?.agent ?? getSsrfSafeAgent(parsedProbe.toString());
+
+  let settled = false;
+  let deadlineTimer: NodeJS.Timeout | null = null;
+  let activeReq: http.ClientRequest | null = null;
+
+  const settleFailure = (reason: string) => {
+    if (settled) return;
+    settled = true;
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
+    }
+    breaker.state = 'OPEN';
+    breaker.lastStateChange = Date.now();
+    breaker.probeInFlight = false;
+    console.warn(`❌ [Circuit Breaker] Probe failed for origin '${parsedOrigin.origin}': ${reason}. Circuit remains OPEN.`);
+  };
+
+  const settleSuccess = (statusCode: number) => {
+    if (settled) return;
+    settled = true;
+    if (deadlineTimer) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
+    }
+    breaker.state = 'CLOSED';
+    breaker.consecutiveFailures = 0;
+    breaker.probeInFlight = false;
+    breaker.lastStateChange = Date.now();
+    console.log(`✅ [Circuit Breaker] Probe succeeded (${statusCode}) for origin '${parsedOrigin.origin}'. Circuit is now CLOSED.`);
+  };
 
   try {
-    const parsed = new URL(probeUrl);
     const req = requestModule.request(
       {
-        protocol: parsed.protocol,
-        hostname: parsed.hostname,
-        port: parsed.port || (isHttps ? 443 : 80),
-        path: parsed.pathname + parsed.search,
+        protocol: parsedProbe.protocol,
+        hostname: parsedProbe.hostname,
+        port: parsedProbe.port || (isHttps ? 443 : 80),
+        path: parsedProbe.pathname + parsedProbe.search,
         method: 'GET',
         agent,
         timeout: UPSTREAM_TIMEOUT_MS,
@@ -96,41 +182,70 @@ export function launchSyntheticHealthProbe(origin: string, healthCheckPath?: str
         }
       },
       (res) => {
-        res.resume();
-
         const statusCode = res.statusCode || 500;
-        if (statusCode < 500) {
-          breaker.state = 'CLOSED';
-          breaker.consecutiveFailures = 0;
-          breaker.probeInFlight = false;
-          breaker.lastStateChange = Date.now();
-          console.log(`✅ [Circuit Breaker] Probe succeeded (${statusCode}) for origin '${origin}'. Circuit is now CLOSED.`);
-        } else {
-          breaker.state = 'OPEN';
-          breaker.lastStateChange = Date.now();
-          breaker.probeInFlight = false;
-          console.warn(`❌ [Circuit Breaker] Probe returned ${statusCode} for origin '${origin}'. Circuit remains OPEN.`);
-        }
+        let bytesRead = 0;
+        let oversized = false;
+        let completed = false;
+
+        res.on('data', (chunk: Buffer) => {
+          bytesRead += chunk.length;
+          if (bytesRead > MAX_PROBE_RESPONSE_BYTES) {
+            oversized = true;
+            res.destroy();
+            settleFailure('response_too_large');
+          }
+        });
+
+        res.on('aborted', () => {
+          if (!oversized) {
+            settleFailure('response_aborted');
+          }
+        });
+
+        res.on('error', (err) => {
+          if (!oversized) {
+            settleFailure(err.message || 'response_error');
+          }
+        });
+
+        res.on('end', () => {
+          completed = true;
+          if (oversized) return;
+          // Redirects (3xx) are NOT followed server-side; only completed < 500 responses close the breaker.
+          if (statusCode < 500) {
+            settleSuccess(statusCode);
+          } else {
+            settleFailure(`http_${statusCode}`);
+          }
+        });
+
+        res.on('close', () => {
+          if (!completed && !oversized) {
+            settleFailure('response_closed_incomplete');
+          }
+        });
       }
     );
+    activeReq = req;
+
+    // Total probe deadline covering DNS, connect, headers, and body completion
+    deadlineTimer = setTimeout(() => {
+      settleFailure('probe_deadline_exceeded');
+      activeReq?.destroy(new Error('Synthetic health probe deadline exceeded'));
+    }, UPSTREAM_TIMEOUT_MS);
 
     req.on('timeout', () => {
+      settleFailure('socket_timeout');
       req.destroy(new Error('Synthetic health probe timed out'));
     });
 
     req.on('error', (err) => {
-      breaker.state = 'OPEN';
-      breaker.lastStateChange = Date.now();
-      breaker.probeInFlight = false;
-      console.warn(`❌ [Circuit Breaker] Probe failed for origin '${origin}': ${err.message}. Circuit remains OPEN.`);
+      settleFailure(err.message || 'request_error');
     });
 
     req.end();
   } catch (err: any) {
-    breaker.state = 'OPEN';
-    breaker.lastStateChange = Date.now();
-    breaker.probeInFlight = false;
-    console.warn(`❌ [Circuit Breaker] Probe initialization failure for origin '${origin}':`, err?.message || err);
+    settleFailure(err?.message || 'init_error');
   }
 }
 
@@ -252,23 +367,7 @@ export function getCircuitBreakerState(origin: string): Readonly<UpstreamCircuit
 }
 
 export function getAllCircuitBreakers(): UpstreamCircuitBreaker[] {
-  const list = Array.from(circuitBreakers.values());
-  if (list.length === 0) {
-    const defaultOrigin = process.env.UPSTREAM_TARGET_URL
-      ? extractOrigin(process.env.UPSTREAM_TARGET_URL) || 'http://httpbin.org'
-      : 'http://httpbin.org';
-    return [
-      {
-        origin: defaultOrigin,
-        state: 'CLOSED',
-        consecutiveFailures: 0,
-        lastStateChange: Date.now(),
-        inFlight: 0,
-        probeInFlight: false
-      }
-    ];
-  }
-  return list;
+  return Array.from(circuitBreakers.values());
 }
 
 export function resetAllCircuitBreakers(): void {

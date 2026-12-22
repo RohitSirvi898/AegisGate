@@ -3,6 +3,13 @@ import dotenv from 'dotenv';
 // Load .env before any dependent ESM modules evaluate configuration.
 dotenv.config();
 
+// Phase 2: ALLOW_PRIVATE_UPSTREAMS is obsolete and ignored (public upstreams only).
+if (process.env.ALLOW_PRIVATE_UPSTREAMS === 'true') {
+  console.warn(
+    '[Config Warning] ALLOW_PRIVATE_UPSTREAMS=true is deprecated and ignored. AegisGate enforces public upstreams only.'
+  );
+}
+
 const INSECURE_JWT_DEFAULTS = new Set([
   'aegis_fallback_jwt_secret_key_123',
   'aegisgate_fallback_deep_signing_secret_key',

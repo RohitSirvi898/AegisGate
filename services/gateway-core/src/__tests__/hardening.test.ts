@@ -191,8 +191,8 @@ console.log('\n--- TEST 4: Per-Upstream Circuit Breaker & Bulkhead ---');
 
 resetAllCircuitBreakers();
 
-const testOrigin = 'https://upstream-service.internal:8443';
-assert.equal(extractOrigin('https://upstream-service.internal:8443/api/v1?query=1'), testOrigin);
+const testOrigin = 'https://upstream-service.example.com:8443';
+assert.equal(extractOrigin('https://upstream-service.example.com:8443/api/v1?query=1'), testOrigin);
 
 const breaker = getOrCreateCircuitBreaker(testOrigin);
 assert.equal(breaker.state, 'CLOSED');

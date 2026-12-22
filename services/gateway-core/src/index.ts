@@ -30,18 +30,95 @@ import { authRouter } from './routes/auth.js';
 import { projectsRouter } from './routes/projects.js';
 import { usersRouter } from './routes/users.js';
 import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './utils/errors.js';
-import { getClientIp } from './utils/ip.js';
+import { getClientIp, getClientIpFull } from './utils/ip.js';
 import { ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
 import { latencyTracker } from './utils/latencyTracker.js';
 import { CONTROL_PLANE_PREFIXES } from './utils/routes.js';
 
 const PORT = process.env.PORT || 8080;
 
-http.globalAgent = ssrfHttpAgent;
-https.globalAgent = ssrfHttpsAgent;
+export interface CreateAppOptions {
+  /**
+   * TEST-ONLY outbound agent overrides for isolated local fixture socket/TLS tests.
+   * Never populated from environment variables, requests, or persisted tenant settings.
+   */
+  testHttpAgent?: http.Agent;
+  testHttpsAgent?: https.Agent;
+  testValidateTarget?: (rawUrl: string) => { valid: boolean; reason?: string; canonicalUrl?: string; protocol?: string; hostname?: string; port?: number };
+}
 
-export function createApp(): express.Express {
+const HOP_BY_HOP_HEADERS = new Set<string>([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade'
+]);
+
+const EXACT_STRIP_HEADERS = new Set<string>([
+  'forwarded',
+  'x-real-ip',
+  'x-aegis-api-key',
+  'x-api-key',
+  'x-shielded-by',
+  'expect'
+]);
+
+/**
+ * R09: Sanitize outgoing request headers BEFORE invoking http-proxy-middleware
+ * (do not rely on http-proxy's proxyReq event, which is not emitted for every request,
+ * e.g., Expect: 100-continue or queued socket paths).
+ */
+function sanitizeOutboundProxyHeaders(req: Request, _res: Response, next: NextFunction): void {
+  const connectionNominated = new Set<string>();
+  const rawConnection = req.headers['connection'];
+  if (rawConnection) {
+    const connStr = Array.isArray(rawConnection) ? rawConnection.join(',') : rawConnection;
+    for (const token of connStr.split(',')) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized) connectionNominated.add(normalized);
+    }
+  }
+
+  for (const key of Object.keys(req.headers)) {
+    const lower = key.toLowerCase();
+    // Preserve transfer-encoding & connection only where Node HTTP framing requires it?
+    // Remove hop-by-hop headers (except transfer-encoding for streamed bodies) and nominated headers.
+    if (lower !== 'transfer-encoding' && (HOP_BY_HOP_HEADERS.has(lower) || connectionNominated.has(lower))) {
+      delete req.headers[key];
+      continue;
+    }
+    if (
+      EXACT_STRIP_HEADERS.has(lower) ||
+      lower.startsWith('x-forwarded-') ||
+      lower.startsWith('x-user-')
+    ) {
+      delete req.headers[key];
+    }
+  }
+
+  // Reconstruct only verified forwarding metadata from validated connection context.
+  const verifiedClientIp = (req as any).clientIpFull || getClientIpFull(req);
+  const verifiedProto = req.protocol || 'http';
+  const requestId = (req as any).requestId || getOrSetRequestId(req);
+
+  req.headers['x-forwarded-for'] = verifiedClientIp;
+  req.headers['x-real-ip'] = verifiedClientIp;
+  req.headers['x-forwarded-proto'] = verifiedProto;
+  req.headers['x-request-id'] = requestId;
+  req.headers['x-shielded-by'] = 'AegisGate-Core';
+
+  next();
+}
+
+export function createApp(appOptions?: CreateAppOptions): express.Express {
   const app = express();
+  const validateFn = appOptions?.testValidateTarget ?? validateTargetUrl;
+  const httpAgent = appOptions?.testHttpAgent ?? ssrfHttpAgent;
+  const httpsAgent = appOptions?.testHttpsAgent ?? ssrfHttpsAgent;
 
 app.use((req: Request, res: Response, next: NextFunction): void => {
   const startHr = process.hrtime.bigint();
@@ -86,6 +163,8 @@ app.use((err: any, req: Request, res: Response, next: NextFunction): void => {
 });
 
 app.use((req: Request, _res: Response, next: NextFunction): void => {
+  const fullIp = getClientIpFull(req);
+  (req as any).clientIpFull = fullIp;
   (req as any).clientIp = getClientIp(req);
   next();
 });
@@ -168,7 +247,7 @@ const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunc
         return;
       }
 
-      targetUrl = project.targetUrl || process.env.UPSTREAM_TARGET_URL || null;
+      targetUrl = project.targetUrl || null;
       dryRun = project.dryRun ?? true;
       enableLLMAudit = project.enableLLMAudit ?? true;
       slackWebhookUrl = project.slackWebhookUrl || '';
@@ -197,9 +276,9 @@ const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunc
       }
     }
 
-    const ssrfCheck = validateTargetUrl(targetUrl);
+    const ssrfCheck = validateFn(targetUrl);
     if (!ssrfCheck.valid) {
-      console.warn(`[SSRF Guard Rejected Target] ${targetUrl}: ${ssrfCheck.reason}`);
+      console.warn(`[SSRF Guard Rejected Target]: ${ssrfCheck.reason}`);
       sendGatewayError(res, 503, 'upstream_unavailable', req);
       return;
     }
@@ -210,7 +289,7 @@ const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunc
       return currentPath === r.pathPattern || currentPath.startsWith(r.pathPattern.replace(/\*$/, ''));
     });
 
-    (req as any).targetUrl = targetUrl;
+    (req as any).targetUrl = ssrfCheck.canonicalUrl || targetUrl;
     (req as any).projectId = projectId;
     (req as any).dryRun = dryRun;
     (req as any).enableLLMAudit = enableLLMAudit;
@@ -230,34 +309,45 @@ const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunc
   }
 };
 
-app.use(
-  '/',
-  dynamicTargetResolver,
-  securityFilter,
-  createResponseCacheMiddleware(),
-  createCircuitBreakerMiddleware(),
+const createProtocolProxy = (agent: http.Agent | https.Agent, isHttps: boolean) =>
   createProxyMiddleware({
     router: async (req) => {
-      return (req as any).targetUrl || process.env.UPSTREAM_TARGET_URL;
+      return (req as any).targetUrl;
     },
+    agent,
     changeOrigin: true,
-    secure: false,
-    xfwd: true,
+    secure: isHttps ? true : undefined,
+    xfwd: false,
+    followRedirects: false,
     timeout: UPSTREAM_TIMEOUT_MS,
     proxyTimeout: UPSTREAM_TIMEOUT_MS,
     on: {
       proxyReq: (proxyReq, req, _res) => {
-        proxyReq.removeHeader('x-aegis-api-key');
-        proxyReq.removeHeader('x-api-key');
-        proxyReq.setHeader('X-Request-Id', (req as any).requestId || getOrSetRequestId(req as Request));
-        proxyReq.setHeader('X-Shielded-By', 'AegisGate-Core');
         fixRequestBody(proxyReq, req);
       },
       error: (err, req, res) => {
         handleProxyError(err, req as Request, res as ServerResponse);
       }
     }
-  })
+  });
+
+const httpProxy = createProtocolProxy(httpAgent, false);
+const httpsProxy = createProtocolProxy(httpsAgent, true);
+
+app.use(
+  '/',
+  dynamicTargetResolver,
+  securityFilter,
+  createResponseCacheMiddleware(),
+  createCircuitBreakerMiddleware(),
+  sanitizeOutboundProxyHeaders,
+  (req: Request, res: Response, next: NextFunction) => {
+    const targetUrl = String((req as any).targetUrl || '');
+    if (targetUrl.startsWith('https://')) {
+      return httpsProxy(req, res, next);
+    }
+    return httpProxy(req, res, next);
+  }
 );
 
 app.use((req: Request, res: Response): void => {

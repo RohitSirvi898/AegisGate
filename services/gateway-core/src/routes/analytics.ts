@@ -114,7 +114,7 @@ analyticsRouter.post('/telemetry', async (req: Request, res: Response) => {
       }
       projectId = String(project._id);
       const cachePayload = JSON.stringify({
-        targetUrl: project.targetUrl || process.env.UPSTREAM_TARGET_URL || '',
+        targetUrl: project.targetUrl || '',
         dryRun: project.dryRun ?? true,
         enableLLMAudit: project.enableLLMAudit ?? true,
         slackWebhookUrl: project.slackWebhookUrl || '',

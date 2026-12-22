@@ -1,28 +1,30 @@
 services:
   # 1. Distributed Cache Layer (Rate Limiting & Tenant Resolution)
+  # Internal-only by default. Use docker-compose.dev-ports.yml for localhost-only debugging.
   aegis-cache:
     image: redis:7.2-alpine
     container_name: aegis-cache
     restart: always
-    ports:
-      - "6379:6379"
-    command: redis-server --appendonly yes
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - aegis_redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 5
 
   # 2. Asynchronous Event Stream (Data Plane -> Control Plane decoupling)
+  # Internal-only by default. Use docker-compose.dev-ports.yml for localhost-only debugging.
   aegis-queue:
     image: rabbitmq:3.12-management-alpine
     container_name: aegis-queue
     restart: always
-    ports:
-      - "5672:5672"   # AMQP protocol port
-      - "15672:15672" # Management Dashboard UI
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER must be set}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}
     volumes:
       - aegis_rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -32,19 +34,18 @@ services:
       retries: 3
 
   # 3. Persistent Analytics Store (Threat Logs & Security Audits)
+  # Internal-only by default. Use docker-compose.dev-ports.yml for localhost-only debugging.
   aegis-db:
     image: mongo:7.0
     container_name: aegis-db
     restart: always
-    ports:
-      - "27017:27017"
     environment:
-      MONGO_INITDB_ROOT_USERNAME: aegis_admin
-      MONGO_INITDB_ROOT_PASSWORD: aegis_secure_password
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:?MONGO_INITDB_ROOT_USERNAME must be set}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?MONGO_INITDB_ROOT_PASSWORD must be set}
     volumes:
       - aegis_mongo_data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD-SHELL", "mongosh --quiet --username \"$$MONGO_INITDB_ROOT_USERNAME\" --password \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"db.adminCommand('ping').ok\" | grep -q 1"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -57,18 +58,17 @@ services:
     container_name: gateway-core
     restart: always
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - PORT=8080
-      - MONGO_URI=${MONGO_URI:-mongodb://aegis_admin:aegis_secure_password@aegis-db:27017/aegis_gate?authSource=admin}
+      - NODE_ENV=${NODE_ENV:-development}
+      - MONGO_URI=${MONGO_URI:?MONGO_URI must be set}
       - REDIS_HOST=aegis-cache
       - REDIS_PORT=6379
-      - REDIS_URL=redis://aegis-cache:6379
-      - RABBITMQ_URL=amqp://aegis-queue:5672
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@aegis-cache:6379
+      - RABBITMQ_URL=amqp://${RABBITMQ_USER:?RABBITMQ_USER must be set}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}@aegis-queue:5672
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set to a strong secret (minimum 32 characters)}
-      - UPSTREAM_TARGET_URL=${UPSTREAM_TARGET_URL:-http://httpbin.org/anything}
-      - ALLOW_PRIVATE_UPSTREAMS=true
-      - TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.16.0.0/12,192.168.0.0/16,10.0.0.0/8
+      - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
     depends_on:
       aegis-cache:
         condition: service_healthy
@@ -85,8 +85,8 @@ services:
     container_name: async-audit-worker
     restart: always
     environment:
-      - MONGO_URI=${MONGO_URI:-mongodb://aegis_admin:aegis_secure_password@aegis-db:27017/aegis_gate?authSource=admin}
-      - RABBITMQ_URL=amqp://aegis-queue:5672
+      - MONGO_URI=${MONGO_URI:?MONGO_URI must be set}
+      - RABBITMQ_URL=amqp://${RABBITMQ_USER:?RABBITMQ_USER must be set}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}@aegis-queue:5672
     depends_on:
       aegis-queue:
         condition: service_healthy
@@ -101,7 +101,7 @@ services:
     container_name: admin-dashboard
     restart: always
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     depends_on:
       - gateway-core
 

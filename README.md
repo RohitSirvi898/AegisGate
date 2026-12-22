@@ -120,8 +120,8 @@ services:
       - REDIS_URL=redis://aegis-cache:6379
       - RABBITMQ_URL=amqp://aegis-queue:5672
       - MONGO_URI=mongodb+srv://<USER>:<PASS>@cluster.mongodb.net/AegisGate
-      - JWT_SECRET=your_jwt_signing_key_here
-      - ALLOW_PRIVATE_UPSTREAMS=true
+      - JWT_SECRET=<STRONG_RANDOM_SECRET_AT_LEAST_32_CHARS>
+      - NODE_ENV=production
     depends_on:
       - aegis-cache
       - aegis-queue
@@ -147,8 +147,14 @@ networks:
 
 ### Step 2: Boot Infrastructure
 
+Copy `.env.example` to `.env` and populate strong, unique values for `JWT_SECRET`, `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`, `MONGO_URI`, `REDIS_PASSWORD`, `RABBITMQ_USER`, and `RABBITMQ_PASSWORD` before starting Compose.
+
+> **Credential Migration for Existing Volumes**: MongoDB and RabbitMQ initialize root/default users only on an **empty** data volume. Do **not** run `docker compose down -v` on data you want to keep. To migrate existing volumes safely: (1) back up MongoDB (`mongodump`) and export RabbitMQ definitions, (2) update/create users inside the running instances (`db.changeUserPassword` / `rabbitmqctl add_user` & `delete_user guest`), (3) set matching credentials in `.env`, and (4) restart the application services. Redis picks up `--requirepass` immediately on restart.
+
 ```bash
 docker compose up -d --build
+# Optional localhost-only debugging ports (127.0.0.1 only, never 0.0.0.0):
+# docker compose -f docker-compose.yml -f docker-compose.dev-ports.yml up -d
 ```
 
 ### Step 3: Route Client Traffic

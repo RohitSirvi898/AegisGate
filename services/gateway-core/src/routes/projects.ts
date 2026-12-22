@@ -6,23 +6,14 @@ import mongoose from 'mongoose';
 import { redisClient } from '../config/redis.js';
 import { requireAuth, type AuthRequest } from '../middleware/requireAuth.js';
 import { ProjectModel } from '../models/project.js';
+import { validateTargetUrlWithDns, validateWebhookUrl } from '../utils/ssrf.js';
 
 const projectsRouter = Router();
 
-const isValidWebhookUrl = (url?: string): boolean => {
-  if (!url || url.trim() === '') return true;
-  try {
-    const parsed = new URL(url.trim());
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-};
-
 projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { targetUrl, dryRun, enableLLMAudit, slackWebhookUrl, discordWebhookUrl } = req.body;
-    const nameInput = req.body.projectName || req.body.name;
+    const { targetUrl, dryRun, enableLLMAudit, slackWebhookUrl, discordWebhookUrl } = req.body ?? {};
+    const nameInput = req.body?.projectName || req.body?.name;
 
     if (!nameInput || typeof nameInput !== 'string' || nameInput.trim() === '') {
       return res.status(400).json({
@@ -31,10 +22,38 @@ projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) =>
       });
     }
 
-    if (!isValidWebhookUrl(slackWebhookUrl) || !isValidWebhookUrl(discordWebhookUrl)) {
+    if (targetUrl !== undefined && typeof targetUrl !== 'string') {
       return res.status(400).json({
         error: 'Bad Request',
-        message: 'Invalid Slack or Discord Webhook URL format.'
+        message: 'Target URL must be a string.'
+      });
+    }
+
+    let validatedTargetUrl = '';
+    if (typeof targetUrl === 'string' && targetUrl.trim() !== '') {
+      const targetCheck = await validateTargetUrlWithDns(targetUrl.trim());
+      if (!targetCheck.valid) {
+        return res.status(400).json({
+          error: 'Bad Request',
+          message: targetCheck.reason
+        });
+      }
+      validatedTargetUrl = targetCheck.canonicalUrl || targetUrl.trim();
+    }
+
+    const slackCheck = validateWebhookUrl(slackWebhookUrl, 'slack');
+    if (!slackCheck.valid) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: slackCheck.reason
+      });
+    }
+
+    const discordCheck = validateWebhookUrl(discordWebhookUrl, 'discord');
+    if (!discordCheck.valid) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: discordCheck.reason
       });
     }
 
@@ -44,11 +63,11 @@ projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) =>
       projectName: nameInput.trim(),
       developerId: new mongoose.Types.ObjectId(String(req.user!.userId)),
       apiKey,
-      targetUrl: typeof targetUrl === 'string' ? targetUrl.trim() : '',
+      targetUrl: validatedTargetUrl,
       dryRun: typeof dryRun === 'boolean' ? dryRun : true,
       enableLLMAudit: typeof enableLLMAudit === 'boolean' ? enableLLMAudit : true,
-      slackWebhookUrl: typeof slackWebhookUrl === 'string' ? slackWebhookUrl.trim() : '',
-      discordWebhookUrl: typeof discordWebhookUrl === 'string' ? discordWebhookUrl.trim() : ''
+      slackWebhookUrl: slackCheck.normalized,
+      discordWebhookUrl: discordCheck.normalized
     });
 
     await newProject.save();
@@ -70,15 +89,42 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid project ID format.' });
     }
 
-    const { targetUrl, dryRun, enableLLMAudit, slackWebhookUrl, discordWebhookUrl } = req.body;
-    const nameInput = req.body.projectName || req.body.name;
+    const { targetUrl, dryRun, enableLLMAudit, slackWebhookUrl, discordWebhookUrl } = req.body ?? {};
+    const nameInput = req.body?.projectName || req.body?.name;
 
-    if (slackWebhookUrl !== undefined && !isValidWebhookUrl(slackWebhookUrl)) {
-      return res.status(400).json({ error: 'Bad Request', message: 'Invalid Slack Webhook URL format.' });
+    if (targetUrl !== undefined && typeof targetUrl !== 'string') {
+      return res.status(400).json({ error: 'Bad Request', message: 'Target URL must be a string.' });
     }
 
-    if (discordWebhookUrl !== undefined && !isValidWebhookUrl(discordWebhookUrl)) {
-      return res.status(400).json({ error: 'Bad Request', message: 'Invalid Discord Webhook URL format.' });
+    let nextTargetUrl: string | undefined;
+    if (targetUrl !== undefined) {
+      if (targetUrl.trim() === '') {
+        nextTargetUrl = '';
+      } else {
+        const targetCheck = await validateTargetUrlWithDns(targetUrl.trim());
+        if (!targetCheck.valid) {
+          return res.status(400).json({ error: 'Bad Request', message: targetCheck.reason });
+        }
+        nextTargetUrl = targetCheck.canonicalUrl || targetUrl.trim();
+      }
+    }
+
+    let nextSlackWebhook: string | undefined;
+    if (slackWebhookUrl !== undefined) {
+      const slackCheck = validateWebhookUrl(slackWebhookUrl, 'slack');
+      if (!slackCheck.valid) {
+        return res.status(400).json({ error: 'Bad Request', message: slackCheck.reason });
+      }
+      nextSlackWebhook = slackCheck.normalized;
+    }
+
+    let nextDiscordWebhook: string | undefined;
+    if (discordWebhookUrl !== undefined) {
+      const discordCheck = validateWebhookUrl(discordWebhookUrl, 'discord');
+      if (!discordCheck.valid) {
+        return res.status(400).json({ error: 'Bad Request', message: discordCheck.reason });
+      }
+      nextDiscordWebhook = discordCheck.normalized;
     }
 
     const project = await ProjectModel.findOne({
@@ -93,8 +139,8 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
     if (typeof nameInput === 'string' && nameInput.trim() !== '') {
       project.projectName = nameInput.trim();
     }
-    if (typeof targetUrl === 'string') {
-      project.targetUrl = targetUrl.trim();
+    if (nextTargetUrl !== undefined) {
+      project.targetUrl = nextTargetUrl;
     }
     if (typeof dryRun === 'boolean') {
       project.dryRun = dryRun;
@@ -102,11 +148,11 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
     if (typeof enableLLMAudit === 'boolean') {
       project.enableLLMAudit = enableLLMAudit;
     }
-    if (typeof slackWebhookUrl === 'string') {
-      project.slackWebhookUrl = slackWebhookUrl.trim();
+    if (nextSlackWebhook !== undefined) {
+      project.slackWebhookUrl = nextSlackWebhook;
     }
-    if (typeof discordWebhookUrl === 'string') {
-      project.discordWebhookUrl = discordWebhookUrl.trim();
+    if (nextDiscordWebhook !== undefined) {
+      project.discordWebhookUrl = nextDiscordWebhook;
     }
 
     await project.save();

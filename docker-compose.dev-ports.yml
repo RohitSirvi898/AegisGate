@@ -1,0 +1,14 @@
+# Optional localhost-only debugging override for local development.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.dev-ports.yml up
+# Never binds dependencies to 0.0.0.0.
+services:
+  aegis-cache:
+    ports:
+      - "127.0.0.1:6379:6379"
+  aegis-queue:
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+  aegis-db:
+    ports:
+      - "127.0.0.1:27017:27017"
