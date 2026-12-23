@@ -1,20 +1,44 @@
+import net from 'node:net';
+
 const SENSITIVE_KEYS = [
   'password',
+  'passwd',
   'pass',
   'token',
   'auth',
   'authorization',
+  'cookie',
+  'set-cookie',
   'secret',
   'credit_card',
+  'creditcard',
+  'card_number',
+  'cardnumber',
   'ssn',
   'cvv',
-  'api_key'
+  'api_key',
+  'apikey',
+  'x-api-key',
+  'x-aegis-api-key',
+  'webhook',
+  'slackwebhookurl',
+  'discordwebhookurl'
 ];
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_SCRUB_DEPTH = 6;
+const MAX_SCRUB_KEYS = 32;
+
 const SENSITIVE_STRING_REGEX = new RegExp(
-  `(["']?(?:${SENSITIVE_KEYS.join('|')})["']?\\s*[:=]\\s*)(["']?)(?:[^\\s,"'\\}]+)\\2`,
+  `(["']?(?:${SENSITIVE_KEYS.join('|')})["']?\\s*[:=]\\s*)(["']?)(?:[^\\s,"'\\}&]+)\\2`,
   'gi'
 );
+
+const AEGIS_API_KEY_REGEX = /ag_live_(?:[0-9a-f]{64}|[0-9a-f]{48})/gi;
+const BEARER_TOKEN_REGEX = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const WEBHOOK_URL_REGEX = /https?:\/\/(?:hooks\.slack\.com|(?:\w+\.)?discord(?:app)?\.com\/api\/webhooks)\/[^\s"'<>]+/gi;
+const WEBHOOK_HOST_REGEX = /(?:hooks\.slack\.com|discord(?:app)?\.com\/api\/webhooks)/i;
 
 const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/gi;
 const CARD_REGEX = /\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b/g;
@@ -25,7 +49,126 @@ const isSensitiveKey = (key: string): boolean => {
   return SENSITIVE_KEYS.some((sensitive) => lowerKey === sensitive || lowerKey.includes(sensitive));
 };
 
-export function sanitizePayload(data: any): any {
+function boundedDecode(input: string, maxPasses = 2): string {
+  let current = input;
+  for (let i = 0; i < maxPasses; i += 1) {
+    try {
+      const next = decodeURIComponent(current);
+      if (next === current) break;
+      current = next;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function tryBase64DecodeCandidate(input: string): string | null {
+  if (!/^[A-Za-z0-9+/=_-]{24,}$/.test(input)) return null;
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = Buffer.from(normalized, 'base64').toString('utf8');
+    if (/^[\x20-\x7e]+$/.test(decoded)) return decoded;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function containsSensitiveCredential(input: string): boolean {
+  if (!input) return false;
+  const decoded = boundedDecode(input, 2);
+  const candidates = [input, decoded];
+  for (const c of candidates) {
+    if (
+      /ag_live_(?:[0-9a-f]{64}|[0-9a-f]{48})/i.test(c) ||
+      WEBHOOK_HOST_REGEX.test(c) ||
+      /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i.test(c) ||
+      /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/.test(c) ||
+      /(?:^|[/?&;\s])(?:api_?key|token|secret|password|passwd|authorization|cookie)\s*[:=]/i.test(c)
+    ) {
+      return true;
+    }
+  }
+  for (const seg of decoded.split('/')) {
+    if (seg.length >= 24) {
+      const b64 = tryBase64DecodeCandidate(seg);
+      if (b64 && containsSensitiveCredential(b64)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function redactBase64Tokens(input: string): string {
+  return input.replace(/[A-Za-z0-9+/=_-]{24,}/g, (token) => {
+    const decoded = tryBase64DecodeCandidate(token);
+    if (decoded && containsSensitiveCredential(decoded)) {
+      return '[REDACTED_ENCODED_CREDENTIAL]';
+    }
+    return token;
+  });
+}
+
+export function scrubString(input: string): string {
+  let result = input;
+  result = result.replace(AEGIS_API_KEY_REGEX, '[REDACTED_API_KEY]');
+  result = result.replace(WEBHOOK_URL_REGEX, '[REDACTED_WEBHOOK_URL]');
+  result = result.replace(BEARER_TOKEN_REGEX, 'Bearer [REDACTED_TOKEN]');
+  result = result.replace(JWT_REGEX, '[REDACTED_JWT]');
+  result = result.replace(SSN_REGEX, '[REDACTED_SSN]');
+  result = result.replace(CARD_REGEX, '[REDACTED_CARD]');
+  result = result.replace(EMAIL_REGEX, '[REDACTED_EMAIL]');
+  result = result.replace(SENSITIVE_STRING_REGEX, '$1"[REDACTED]"');
+  result = redactBase64Tokens(result);
+  if (WEBHOOK_HOST_REGEX.test(result)) {
+    result = result.replace(WEBHOOK_HOST_REGEX, '[REDACTED_WEBHOOK_URL]');
+  }
+  return result;
+}
+
+export function sanitizePathForTelemetry(rawPath: string): string {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return '/';
+  const qIdx = rawPath.indexOf('?');
+  const hIdx = rawPath.indexOf('#');
+  let cut = rawPath.length;
+  if (qIdx >= 0 && qIdx < cut) cut = qIdx;
+  if (hIdx >= 0 && hIdx < cut) cut = hIdx;
+  const cleaned = rawPath.slice(0, cut).trim();
+  if (!cleaned) return '/';
+  if (containsSensitiveCredential(cleaned)) {
+    return '/[REDACTED_PATH]';
+  }
+  return scrubString(cleaned);
+}
+
+export function isSafeTelemetryRequestId(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(raw)) return false;
+  if (containsSensitiveCredential(raw)) return false;
+  if (scrubString(raw) !== raw) return false;
+  return true;
+}
+
+export function deriveDeterministicRequestId(raw: unknown, stableFallbackEventId: string): string {
+  return isSafeTelemetryRequestId(raw) ? raw : stableFallbackEventId;
+}
+
+export function sanitizeClientIpForTelemetry(raw: unknown): string {
+  if (typeof raw !== 'string') return 'unknown-client';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || trimmed.includes('%')) return 'unknown-client';
+  if (containsSensitiveCredential(trimmed)) return 'unknown-client';
+  const ipCandidate = trimmed.endsWith('/64') ? trimmed.slice(0, -3) : trimmed;
+  if (net.isIP(ipCandidate) === 0) return 'unknown-client';
+  return trimmed;
+}
+
+function sanitizeInternal(data: any, depth: number): any {
+  if (depth > MAX_SCRUB_DEPTH) {
+    throw new Error('Payload nesting depth exceeded');
+  }
   if (data === null || data === undefined) {
     return data;
   }
@@ -33,43 +176,52 @@ export function sanitizePayload(data: any): any {
   if (typeof data === 'string') {
     const trimmed = data.trim();
     if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      let parsed: unknown;
+      let parsedOk = false;
       try {
-        const parsed = JSON.parse(data);
-        const sanitized = sanitizePayload(parsed);
-        let stringified = JSON.stringify(sanitized);
-        stringified = stringified.replace(SSN_REGEX, '[REDACTED_SSN]');
-        stringified = stringified.replace(CARD_REGEX, '[REDACTED_CARD]');
-        stringified = stringified.replace(EMAIL_REGEX, '[REDACTED_EMAIL]');
-        return stringified;
+        parsed = JSON.parse(data);
+        parsedOk = true;
       } catch {
-        // Fall back to string regex replacement
+        // JSON parsing failure: fall through to free-text credential scrubbing
+      }
+      if (parsedOk) {
+        const sanitized = sanitizeInternal(parsed, depth + 1);
+        return scrubString(JSON.stringify(sanitized));
       }
     }
 
-    let result = data;
-    result = result.replace(SSN_REGEX, '[REDACTED_SSN]');
-    result = result.replace(CARD_REGEX, '[REDACTED_CARD]');
-    result = result.replace(EMAIL_REGEX, '[REDACTED_EMAIL]');
-    result = result.replace(SENSITIVE_STRING_REGEX, '$1"[REDACTED]"');
-
-    return result;
+    const decoded = boundedDecode(data, 2);
+    if (decoded !== data && containsSensitiveCredential(decoded)) {
+      return '[REDACTED_ENCODED_CONTENT]';
+    }
+    return scrubString(data);
   }
 
   if (Array.isArray(data)) {
-    return data.map((item) => sanitizePayload(item));
+    return data.slice(0, MAX_SCRUB_KEYS).map((item) => sanitizeInternal(item, depth + 1));
   }
 
   if (typeof data === 'object') {
     const sanitizedObj: Record<string, any> = {};
+    let count = 0;
     for (const [key, value] of Object.entries(data)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      if (count >= MAX_SCRUB_KEYS) break;
+      count += 1;
+      if (containsSensitiveCredential(key)) continue;
+      const scrubbedKey = scrubString(key);
       if (isSensitiveKey(key)) {
-        sanitizedObj[key] = '[REDACTED]';
+        sanitizedObj[scrubbedKey] = '[REDACTED]';
       } else {
-        sanitizedObj[key] = sanitizePayload(value);
+        sanitizedObj[scrubbedKey] = sanitizeInternal(value, depth + 1);
       }
     }
     return sanitizedObj;
   }
 
   return data;
+}
+
+export function sanitizePayload(data: any): any {
+  return sanitizeInternal(data, 0);
 }

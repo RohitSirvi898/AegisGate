@@ -1,16 +1,29 @@
+import crypto from 'node:crypto';
+
 import { Router, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 
-import { publishThreatLog } from '../config/queue.js';
+import {
+  buildCanonicalEventV2,
+  publishCanonicalEventConfirmed
+} from '../config/queue.js';
 import { telemetryTenantRateLimiter } from '../middleware/rateLimiter.js';
 import { requireAuth, type AuthRequest } from '../middleware/requireAuth.js';
 import { resolveProjectMiddleware } from '../middleware/resolveProject.js';
 import { DeadLetterModel } from '../models/deadLetter.js';
 import { ProjectModel } from '../models/project.js';
 import { ThreatLogModel } from '../models/threatLog.js';
+import {
+  EVENT_SCHEMA_VERSION,
+  MAX_REPLAY_GENERATIONS,
+  validateCanonicalEventV2
+} from '../utils/eventContract.js';
 import { latencyTracker } from '../utils/latencyTracker.js';
+import { sanitizePathForTelemetry, sanitizePayload, scrubString } from '../utils/piiScrubber.js';
 
 const analyticsRouter = Router();
+
+const DLQ_CLAIM_LEASE_MS = 30_000;
 
 analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -71,12 +84,12 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
         p50: overhead.p50,
         p95: overhead.p95,
         p99: overhead.p99,
-        sampleCount: overhead.sampleCount,
+        sampleCount: overhead.sampleCount
       },
       logs
     });
   } catch (error: any) {
-    console.error('❌ Failed to fetch telemetry statistics:', error.message);
+    console.error('❌ Failed to fetch telemetry statistics:', error?.name || 'Error');
     return res.status(500).json({
       error: 'Internal Server Error',
       message: 'Failed to retrieve real-time analytics telemetry data.'
@@ -117,7 +130,7 @@ analyticsRouter.post(
 
       const { endpoint, method, timestamp, clientIp: reportedClientIp, rawBody } = req.body;
 
-      let normalizedEndpoint = '';
+      let normalizedEndpoint = '/';
       if (endpoint !== undefined) {
         if (typeof endpoint !== 'string' || endpoint.length > MAX_TELEMETRY_ENDPOINT_LEN) {
           return res.status(400).json({
@@ -125,7 +138,7 @@ analyticsRouter.post(
             message: `Telemetry endpoint must be a string up to ${MAX_TELEMETRY_ENDPOINT_LEN} characters.`
           });
         }
-        normalizedEndpoint = endpoint;
+        normalizedEndpoint = endpoint || '/';
       }
 
       let normalizedMethod = 'POST';
@@ -144,7 +157,7 @@ analyticsRouter.post(
         normalizedMethod = method.toUpperCase();
       }
 
-      let normalizedTimestamp = new Date().toISOString();
+      let normalizedReportedTimestamp: string | undefined;
       if (timestamp !== undefined) {
         if (
           typeof timestamp !== 'string' ||
@@ -156,9 +169,10 @@ analyticsRouter.post(
             message: 'Telemetry timestamp must be a valid ISO-8601 date string.'
           });
         }
-        normalizedTimestamp = timestamp;
+        normalizedReportedTimestamp = timestamp;
       }
 
+      let normalizedReportedIp: string | undefined;
       if (reportedClientIp !== undefined) {
         if (typeof reportedClientIp !== 'string' || reportedClientIp.length > MAX_TELEMETRY_CLIENT_IP_LEN) {
           return res.status(400).json({
@@ -166,9 +180,12 @@ analyticsRouter.post(
             message: `Telemetry clientIp must be a string up to ${MAX_TELEMETRY_CLIENT_IP_LEN} characters.`
           });
         }
+        if (reportedClientIp.trim() !== '') {
+          normalizedReportedIp = reportedClientIp.trim();
+        }
       }
 
-      let normalizedRawBody = '{}';
+      let normalizedRawBody: string | undefined;
       if (rawBody !== undefined) {
         if (typeof rawBody === 'string') {
           if (rawBody.length > MAX_TELEMETRY_RAW_BODY_LEN) {
@@ -202,27 +219,49 @@ analyticsRouter.post(
         }
       }
 
-      // Derive clientIp from verified gateway connection metadata; treat caller-supplied value
-      // strictly as untrusted reported metadata.
+      // Derive identity strictly from verified gateway context; caller-supplied IP/time are untrusted metadata.
       const verifiedClientIp = (req as any).clientIp || req.ip || req.socket.remoteAddress || 'unknown-client';
+      const requestId = typeof (req as any).requestId === 'string' ? (req as any).requestId : undefined;
 
-      const telemetryPayload = {
+      const canonicalEvent = buildCanonicalEventV2({
+        kind: 'telemetry_ingest',
+        requestId,
         projectId,
         clientIp: verifiedClientIp,
-        ...(typeof reportedClientIp === 'string' && reportedClientIp.trim() !== ''
-          ? { reportedClientIp: reportedClientIp.trim() }
-          : {}),
-        endpoint: normalizedEndpoint,
         method: normalizedMethod,
-        timestamp: normalizedTimestamp,
-        rawBody: normalizedRawBody
-      };
+        path: normalizedEndpoint,
+        statusCode: 202,
+        bodyPreview: normalizedRawBody,
+        reportedClientIp: normalizedReportedIp,
+        reportedTimestamp: normalizedReportedTimestamp
+      });
 
-      await publishThreatLog(telemetryPayload);
+      if (!canonicalEvent) {
+        return res.status(503).json({
+          success: false,
+          error: 'telemetry_unavailable',
+          message: 'Telemetry payload could not be sanitized for broker delivery.'
+        });
+      }
+
+      // Deadline-bounded confirmed-only publication (no async fallback buffer after returning).
+      const publishResult = await publishCanonicalEventConfirmed(canonicalEvent);
+      if (!publishResult.confirmed) {
+        const isAmbiguous = publishResult.outcome === 'ambiguous';
+        return res.status(503).json({
+          success: false,
+          error: isAmbiguous ? 'broker_confirmation_ambiguous' : 'broker_unavailable',
+          message: isAmbiguous
+            ? 'Telemetry broker confirmation was lost or timed out; the event may or may not have been accepted.'
+            : 'Telemetry broker did not confirm delivery.',
+          reason: publishResult.reason || 'unconfirmed'
+        });
+      }
 
       return res.status(202).json({
         success: true,
-        message: 'Telemetry packet queued for asynchronous auditing.',
+        eventId: canonicalEvent.eventId,
+        message: 'Telemetry event confirmed by broker for asynchronous auditing.',
         projectId
       });
     } catch (error: any) {
@@ -263,15 +302,80 @@ async function verifyOwnedProject(req: AuthRequest, res: Response): Promise<{ pr
   return { projectId: String(project._id) };
 }
 
+function toSafeDlqDto(doc: any) {
+  const isV2 = doc.schemaVersion === EVENT_SCHEMA_VERSION && typeof doc.deadLetterId === 'string';
+  const status = doc.status || (isV2 ? 'pending' : 'legacy');
+  const replayable = Boolean(
+    isV2 &&
+    doc.replayable === true &&
+    (status === 'pending' || status === 'retrying') &&
+    typeof doc.replayGeneration === 'number' &&
+    doc.replayGeneration < MAX_REPLAY_GENERATIONS
+  );
+
+  // R36: Structured sanitization on preview content; omit safely if sanitization fails.
+  let rawPreview = '';
+  if (typeof doc.rawBody === 'string' && doc.rawBody.length > 0) {
+    try {
+      const cleaned = sanitizePayload(doc.rawBody);
+      rawPreview = typeof cleaned === 'string' ? scrubString(cleaned) : scrubString(JSON.stringify(cleaned));
+    } catch {
+      rawPreview = '';
+    }
+  }
+
+  return {
+    _id: String(doc._id),
+    projectId: doc.projectId ? String(doc.projectId) : null,
+    timestamp: doc.timestamp instanceof Date ? doc.timestamp.toISOString() : String(doc.timestamp || doc.createdAt || ''),
+    endpoint: typeof doc.endpoint === 'string' ? sanitizePathForTelemetry(doc.endpoint) : '',
+    method: typeof doc.method === 'string' ? doc.method : '',
+    errorReason: typeof doc.errorReason === 'string' ? scrubString(doc.errorReason) : 'Processing failure',
+    retryCount: typeof doc.retryCount === 'number' ? doc.retryCount : 0,
+    status,
+    replayable,
+    replayGeneration: typeof doc.replayGeneration === 'number' ? doc.replayGeneration : 0,
+    rawBody: rawPreview,
+    createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : undefined
+  };
+}
+
 analyticsRouter.get('/dlq', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const owned = await verifyOwnedProject(req, res);
     if (!owned) return;
 
-    const logs = await DeadLetterModel.find({ projectId: owned.projectId }).sort({ createdAt: -1 }).limit(50);
-    return res.status(200).json(logs);
+    // Return pending/retrying v2 rows plus legacy rows (no status field), newest first, max 50.
+    const logs = await DeadLetterModel.find({
+      projectId: owned.projectId,
+      $or: [
+        { status: { $in: ['pending', 'retrying'] } },
+        { schemaVersion: { $ne: EVENT_SCHEMA_VERSION } }
+      ]
+    })
+      .select({
+        _id: 1,
+        schemaVersion: 1,
+        deadLetterId: 1,
+        projectId: 1,
+        timestamp: 1,
+        endpoint: 1,
+        method: 1,
+        errorReason: 1,
+        retryCount: 1,
+        status: 1,
+        replayable: 1,
+        replayGeneration: 1,
+        rawBody: 1,
+        createdAt: 1
+      })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
+
+    return res.status(200).json(logs.map(toSafeDlqDto));
   } catch (error: any) {
-    console.error('❌ Failed to fetch DLQ messages:', error.message);
+    console.error('❌ Failed to fetch DLQ messages:', error?.name || 'Error');
     return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to retrieve Dead-Letter logs.' });
   }
 });
@@ -286,21 +390,201 @@ analyticsRouter.post('/dlq/:id/retry', requireAuth, async (req: AuthRequest, res
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid message ID format.' });
     }
 
-    // Scope lookup strictly to the authenticated owner's projectId
-    const doc = await DeadLetterModel.findOne({ _id: id, projectId: owned.projectId });
-    if (!doc) {
+    const existing = await DeadLetterModel.findOne({ _id: id, projectId: owned.projectId }).lean();
+    if (!existing) {
       return res.status(404).json({ error: 'Not Found', message: 'Dead-letter message not found.' });
     }
 
-    // Phase 1.1 (R02): fail closed without publishing or deleting until confirmed
-    // broker delivery and idempotency are implemented in Phase 5.
-    return res.status(503).json({
-      success: false,
-      error: 'retry_unavailable',
-      message: 'DLQ retry is temporarily disabled pending confirmed broker delivery (Phase 5). Message retained.'
+    // Legacy rows or non-v2 rows remain safely non-retryable.
+    if (existing.schemaVersion !== EVENT_SCHEMA_VERSION || !existing.deadLetterId || !existing.canonicalEvent) {
+      return res.status(503).json({
+        success: false,
+        error: 'retry_unavailable',
+        message: 'Legacy dead-letter record lacks a canonical v2 event and cannot be safely replayed.'
+      });
+    }
+
+    if (existing.status === 'quarantined' || existing.replayable === false) {
+      return res.status(409).json({
+        success: false,
+        error: 'not_replayable',
+        message: 'This dead-letter record is not eligible for replay.'
+      });
+    }
+
+    if (existing.status === 'replayed' || existing.status === 'purged') {
+      return res.status(409).json({
+        success: false,
+        error: 'already_resolved',
+        message: `Dead-letter record is already ${existing.status}.`
+      });
+    }
+
+    // R40: Validate stored original canonical event against row's verified identity
+    // BEFORE claiming or constructing a replay. Never repair mismatches by overwriting fields.
+    const originalCheck = validateCanonicalEventV2(existing.canonicalEvent);
+    if (
+      !originalCheck.ok ||
+      originalCheck.value.projectId !== owned.projectId ||
+      originalCheck.value.eventId !== existing.eventId ||
+      originalCheck.value.replayGeneration !== existing.replayGeneration
+    ) {
+      return res.status(409).json({
+        success: false,
+        error: 'invalid_replay_envelope',
+        message: 'Stored canonical event does not match dead-letter identity and cannot be replayed.'
+      });
+    }
+
+    const currentGen = originalCheck.value.replayGeneration;
+    const expectedNextGen = currentGen + 1;
+    const storedNextGen = existing.nextReplayGeneration;
+    const nextGen = storedNextGen === undefined ? expectedNextGen : storedNextGen;
+
+    if (
+      typeof nextGen !== 'number' ||
+      !Number.isInteger(nextGen) ||
+      nextGen !== expectedNextGen ||
+      nextGen > MAX_REPLAY_GENERATIONS
+    ) {
+      return res.status(409).json({
+        success: false,
+        error: nextGen > MAX_REPLAY_GENERATIONS ? 'max_replays_exceeded' : 'invalid_replay_generation',
+        message: nextGen > MAX_REPLAY_GENERATIONS
+          ? `Maximum manual replay generations (${MAX_REPLAY_GENERATIONS}) reached.`
+          : 'Stored next replay generation does not match the original canonical event generation.'
+      });
+    }
+
+    // Atomic compare-and-set claim with bounded lease.
+    const now = new Date();
+    const claimToken = crypto.randomUUID();
+    const claimExpiresAt = new Date(now.getTime() + DLQ_CLAIM_LEASE_MS);
+
+    const claimed = await DeadLetterModel.findOneAndUpdate(
+      {
+        _id: id,
+        projectId: owned.projectId,
+        schemaVersion: EVENT_SCHEMA_VERSION,
+        replayable: true,
+        $or: [
+          { status: 'pending' },
+          { status: 'retrying', claimExpiresAt: { $lte: now } }
+        ]
+      },
+      {
+        $set: {
+          status: 'retrying',
+          claimToken,
+          claimExpiresAt,
+          nextReplayGeneration: nextGen,
+          updatedAt: now
+        },
+        $inc: { claimVersion: 1 }
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    if (!claimed) {
+      return res.status(409).json({
+        success: false,
+        error: 'retry_in_progress',
+        message: 'Dead-letter message is currently claimed by another replay or already resolved.'
+      });
+    }
+
+    const replayEvent = {
+      ...originalCheck.value,
+      replayGeneration: nextGen
+    };
+
+    const validated = validateCanonicalEventV2(replayEvent);
+    if (!validated.ok) {
+      await DeadLetterModel.updateOne(
+        { _id: id, projectId: owned.projectId, claimToken },
+        {
+          $set: {
+            status: 'pending',
+            claimToken: null,
+            claimExpiresAt: null,
+            updatedAt: new Date()
+          }
+        }
+      );
+      return res.status(409).json({
+        success: false,
+        error: 'invalid_replay_envelope',
+        message: 'Replay event failed validation and cannot be published.'
+      });
+    }
+
+    const publishResult = await publishCanonicalEventConfirmed(validated.value);
+    if (!publishResult.confirmed) {
+      const reason = publishResult.reason || 'unconfirmed';
+      const isAmbiguous = publishResult.outcome === 'ambiguous';
+
+      if (isAmbiguous) {
+        // R40: Preserve active ambiguous claim so concurrent retries & purges are blocked
+        // until the bounded lease expires; nextReplayGeneration stays deterministic.
+        return res.status(503).json({
+          success: false,
+          error: 'broker_confirmation_ambiguous',
+          message: 'Broker confirmation was lost or timed out; the event may or may not have been accepted. Retry is held briefly to prevent conflicting mutations.',
+          reason
+        });
+      }
+
+      // Definite rejection: release claim back to recoverable pending state while keeping nextReplayGeneration.
+      await DeadLetterModel.updateOne(
+        { _id: id, projectId: owned.projectId, claimToken },
+        {
+          $set: {
+            status: 'pending',
+            claimToken: null,
+            claimExpiresAt: null,
+            updatedAt: new Date()
+          }
+        }
+      );
+      return res.status(503).json({
+        success: false,
+        error: 'broker_unavailable',
+        message: 'Broker rejected or did not accept the replay publication. Message remains recoverable.',
+        reason
+      });
+    }
+
+    // R40: Verify claim-token CAS matched when finalizing replay.
+    const finalized = await DeadLetterModel.updateOne(
+      { _id: id, projectId: owned.projectId, claimToken },
+      {
+        $set: {
+          status: 'replayed',
+          replayable: false,
+          claimToken: null,
+          claimExpiresAt: null,
+          updatedAt: new Date()
+        }
+      }
+    );
+
+    if ((finalized.matchedCount ?? 0) !== 1) {
+      return res.status(409).json({
+        success: false,
+        error: 'claim_superseded',
+        message: 'Replay was confirmed by the broker, but the local claim was superseded before finalization. Downstream processing remains idempotent.'
+      });
+    }
+
+    return res.status(202).json({
+      success: true,
+      status: 'queued',
+      eventId: validated.value.eventId,
+      replayGeneration: nextGen,
+      message: 'Dead-letter event confirmed by broker and queued for asynchronous reprocessing.'
     });
   } catch (error: any) {
-    console.error('❌ Failed to validate DLQ retry request:', error.message);
+    console.error('❌ Failed to process DLQ retry request:', error?.name || 'Error');
     return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to process dead-letter retry request.' });
   }
 });
@@ -315,15 +599,64 @@ analyticsRouter.delete('/dlq/:id', requireAuth, async (req: AuthRequest, res: Re
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid message ID format.' });
     }
 
-    // Atomic delete scoped strictly to the authenticated owner's projectId
-    const doc = await DeadLetterModel.findOneAndDelete({ _id: id, projectId: owned.projectId });
-    if (!doc) {
+    const existing = await DeadLetterModel.findOne({ _id: id, projectId: owned.projectId }).lean();
+    if (!existing) {
       return res.status(404).json({ error: 'Not Found', message: 'Dead-letter message not found.' });
     }
 
-    return res.status(200).json({ success: true, message: 'Message purged successfully.' });
+    const now = new Date();
+    // Legacy rows (no stable v2 deadLetterId) retain existing atomic delete semantics.
+    if (existing.schemaVersion !== EVENT_SCHEMA_VERSION || !existing.deadLetterId) {
+      const deleted = await DeadLetterModel.findOneAndDelete({ _id: id, projectId: owned.projectId });
+      if (!deleted) {
+        return res.status(404).json({ error: 'Not Found', message: 'Dead-letter message not found.' });
+      }
+      return res.status(200).json({ success: true, message: 'Message purged successfully.' });
+    }
+
+    // Reject active/unexpired retry claims with 409.
+    if (existing.status === 'retrying' && existing.claimExpiresAt && existing.claimExpiresAt > now) {
+      return res.status(409).json({
+        success: false,
+        error: 'retry_in_progress',
+        message: 'Cannot purge a dead-letter message while a replay is actively in progress.'
+      });
+    }
+
+    // Tombstone v2 row so bridge redelivery cannot resurrect it.
+    const tombstoned = await DeadLetterModel.findOneAndUpdate(
+      {
+        _id: id,
+        projectId: owned.projectId,
+        schemaVersion: EVENT_SCHEMA_VERSION,
+        $or: [
+          { status: { $in: ['pending', 'replayed', 'purged'] } },
+          { status: 'retrying', claimExpiresAt: { $lte: now } }
+        ]
+      },
+      {
+        $set: {
+          status: 'purged',
+          replayable: false,
+          claimToken: null,
+          claimExpiresAt: null,
+          updatedAt: now
+        }
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    if (!tombstoned) {
+      return res.status(409).json({
+        success: false,
+        error: 'retry_in_progress',
+        message: 'Cannot purge a dead-letter message while a replay is actively in progress.'
+      });
+    }
+
+    return res.status(200).json({ success: true, status: 'purged', message: 'Message purged and tombstoned.' });
   } catch (error: any) {
-    console.error('❌ Failed to purge DLQ message:', error.message);
+    console.error('❌ Failed to purge DLQ message:', error?.name || 'Error');
     return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to purge dead-letter message.' });
   }
 });

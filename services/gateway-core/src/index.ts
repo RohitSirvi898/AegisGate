@@ -10,7 +10,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import mongoose from 'mongoose';
 
 import { getJwtConfig } from './config/env.js';
-import { initQueue } from './config/queue.js';
+import { initQueue, shutdownQueue } from './config/queue.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
 import { createCircuitBreakerMiddleware } from './middleware/circuitBreaker.js';
 import { ingressBodyMiddleware, ingressFramingCheckMiddleware } from './middleware/ingressBody.js';
@@ -318,8 +318,28 @@ const isDirectExecution = (() => {
 })();
 
 if (isDirectExecution) {
-  startServer().catch((err: any) => {
-    console.error(err?.message || 'FATAL: Gateway failed to start.');
-    process.exit(1);
-  });
+  startServer()
+    .then((server) => {
+      let stopping = false;
+      const handleShutdown = () => {
+        if (stopping) return;
+        stopping = true;
+        server.close(() => {
+          void shutdownQueue(3_000)
+            .catch(() => {})
+            .finally(() => {
+              mongoose.disconnect().catch(() => {}).finally(() => {
+                process.exit(0);
+              });
+            });
+        });
+        setTimeout(() => process.exit(1), 5_000).unref();
+      };
+      process.once('SIGTERM', handleShutdown);
+      process.once('SIGINT', handleShutdown);
+    })
+    .catch((err: any) => {
+      console.error(err?.message || 'FATAL: Gateway failed to start.');
+      process.exit(1);
+    });
 }

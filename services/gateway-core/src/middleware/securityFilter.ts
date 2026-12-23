@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 
-import { publishThreatLog } from '../config/queue.js';
-import { sendGatewayError } from '../utils/errors.js';
+import { admitTelemetryEvent, buildCanonicalEventV2 } from '../config/queue.js';
+import { getOrSetRequestId, sendGatewayError } from '../utils/errors.js';
 import { getClientIp } from '../utils/ip.js';
 import { isAdminPath, isAnalyticsPath } from '../utils/routes.js';
 import { isScannableContentType, MAX_INGRESS_BODY_BYTES } from './ingressBody.js';
@@ -105,33 +105,36 @@ export const securityFilter = async (req: Request, res: Response, next: NextFunc
 
     if (matchedThreat) {
       // Reuse project identity already resolved by resolveProjectMiddleware; no second key or Redis lookup.
-      const finalProjectId = (req as any).projectId || 'aegis_default_project';
-      const slackWebhookUrl = (req as any).slackWebhookUrl || '';
-      const discordWebhookUrl = (req as any).discordWebhookUrl || '';
+      const verifiedProjectId = typeof (req as any).projectId === 'string' ? (req as any).projectId : null;
+      const requestId = getOrSetRequestId(req, res);
 
       recordAbuseEvent(clientIp, 1).catch((err) => {
-        console.error('[Abuse Scoring Background Error]:', err?.message || err);
+        console.error('[Abuse Scoring Background Error]:', err?.name || 'Error');
       });
 
-      setImmediate(() => {
-        publishThreatLog({
-          projectId: finalProjectId,
-          clientIp,
-          endpoint: rawUrl,
-          method: req.method,
-          timestamp: new Date().toISOString(),
-          rawBody: bodyStr || queryFallback || pathPart,
-          attackVector: matchedThreat,
-          severity: 'HIGH',
-          summary: `Request blocked by AegisGate Security Filter regex match: ${matchedThreat}`,
-          slackWebhookUrl,
-          discordWebhookUrl
-        }).catch((err) => {
-          console.error('[Background Threat Publish Fault]:', err);
-        });
+      // Emit EXACTLY ONE canonical security_block event (never include webhook URLs, raw query, or fragment).
+      // sendGatewayError is called with skipTelemetry: true so the generic error path cannot double-emit.
+      const canonicalEvent = buildCanonicalEventV2({
+        kind: 'security_block',
+        requestId,
+        projectId: verifiedProjectId,
+        clientIp,
+        method: req.method || 'GET',
+        path: pathPart || '/',
+        statusCode: 403,
+        errorCode: 'request_blocked',
+        rule: matchedThreat,
+        attackVector: matchedThreat,
+        category: matchedThreat.toLowerCase().includes('xss') ? 'XSS' : 'Injection',
+        severity: 'HIGH',
+        summary: `Request blocked by AegisGate Security Filter: ${matchedThreat}`,
+        bodyPreview: bodyStr || undefined
       });
+      if (canonicalEvent) {
+        admitTelemetryEvent(canonicalEvent);
+      }
 
-      sendGatewayError(res, 403, 'request_blocked', req);
+      sendGatewayError(res, 403, 'request_blocked', req, { skipTelemetry: true, rule: matchedThreat });
       return;
     }
 

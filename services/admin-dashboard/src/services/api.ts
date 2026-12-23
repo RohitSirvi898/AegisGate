@@ -65,7 +65,7 @@ export interface ProvisionedProjectResult {
 
 export interface DeadLetterLog {
   _id: string;
-  projectId: string;
+  projectId: string | null;
   clientIp?: string;
   endpoint?: string;
   method?: string;
@@ -73,7 +73,9 @@ export interface DeadLetterLog {
   rawBody?: string;
   errorReason?: string;
   retryCount?: number;
-  payload?: any;
+  status?: 'pending' | 'retrying' | 'replayed' | 'purged' | 'quarantined' | 'legacy';
+  replayable?: boolean;
+  replayGeneration?: number;
   createdAt?: string;
 }
 

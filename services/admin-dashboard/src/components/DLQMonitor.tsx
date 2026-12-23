@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { useToast } from '../context/ToastContext';
-import { ApiError, fetchDeadLetterLogs, type DeadLetterLog } from '../services/api';
+import {
+  ApiError,
+  fetchDeadLetterLogs,
+  purgeDeadLetterMessage,
+  retryDeadLetterMessage,
+  type DeadLetterLog
+} from '../services/api';
 import { CloseIcon, ShieldCheckIcon } from './Icons';
 
 interface DLQMonitorProps {
@@ -11,48 +17,67 @@ interface DLQMonitorProps {
 }
 
 interface DisplayMessage {
-  id: string;
+  rawId: string;
+  displayId: string;
   time: string;
   receivedFull: string;
   reason: string;
   retries: string;
+  status: string;
+  replayable: boolean;
   payload: string;
 }
 
 const prototypeMockMessages: DisplayMessage[] = [
   {
-    id: 'DLQ-3071',
+    rawId: 'sample-3071',
+    displayId: 'sample-3071',
     time: '13:12:44',
     receivedFull: '2026-10-03 13:12:44 UTC',
-    reason: 'Invalid JSON',
-    retries: '3 of 3',
+    reason: 'Invalid JSON (sample)',
+    retries: '0',
+    status: 'sample',
+    replayable: false,
     payload: '{"event": "request_blocked", "rule": "sqli.tautology"}'
   },
   {
-    id: 'DLQ-3070',
+    rawId: 'sample-3070',
+    displayId: 'sample-3070',
     time: '12:58:02',
     receivedFull: '2026-10-03 12:58:02 UTC',
-    reason: 'Schema validation failed',
-    retries: '3 of 3',
+    reason: 'Schema validation failed (sample)',
+    retries: '0',
+    status: 'sample',
+    replayable: false,
     payload: '{"event": "request_blocked", "rule": "traversal.dotdot"}'
   },
   {
-    id: 'DLQ-3068',
+    rawId: 'sample-3068',
+    displayId: 'sample-3068',
     time: '11:47:19',
     receivedFull: '2026-10-03 11:47:19 UTC',
-    reason: 'MongoDB write rejected',
-    retries: '3 of 3',
+    reason: 'MongoDB write rejected (sample)',
+    retries: '3',
+    status: 'sample',
+    replayable: false,
     payload: '{"event": "request_blocked", "rule": "xss.event-handler"}'
   }
 ];
+
+function shortenDisplayId(id: string): string {
+  return id.length > 10 ? `...${id.slice(-8)}` : id;
+}
 
 export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: DLQMonitorProps) {
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [inspectOpen, setInspectOpen] = useState<boolean>(true);
-  const [lastRefreshed, setLastRefreshed] = useState<string>('13:26:02 UTC');
+  const [lastRefreshed, setLastRefreshed] = useState<string>('—');
   const [loading, setLoading] = useState<boolean>(false);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [isSimulationEmpty, setIsSimulationEmpty] = useState<boolean>(true);
   const requestGenRef = useRef<number>(0);
 
@@ -63,6 +88,8 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
     const now = new Date();
     const utcTime = now.toTimeString().split(' ')[0] + ' UTC';
     setLastRefreshed(utcTime);
+    setActionError(null);
+    setActionNotice(null);
 
     if (!token) {
       setError(null);
@@ -87,14 +114,18 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
       if (gen !== requestGenRef.current) return;
 
       const mapped: DisplayMessage[] = (liveLogs || []).map((log) => {
-        const timePart = log.timestamp ? log.timestamp.split('T')[1]?.slice(0, 8) || '12:00:00' : '12:00:00';
+        const ts = typeof log.timestamp === 'string' ? log.timestamp : '';
+        const timePart = ts.includes('T') ? ts.split('T')[1]?.slice(0, 8) || ts : ts || '—';
         return {
-          id: log._id ? (log._id.length > 10 ? 'DLQ-' + log._id.slice(-4) : log._id) : 'DLQ-9999',
+          rawId: log._id,
+          displayId: shortenDisplayId(log._id),
           time: timePart,
-          receivedFull: log.timestamp || `${now.toISOString().split('T')[0]} ${timePart} UTC`,
+          receivedFull: ts || '—',
           reason: log.errorReason || 'Processing failure',
-          retries: `${log.retryCount ?? 3} of 3`,
-          payload: log.rawBody || JSON.stringify(log.payload || { event: 'request_blocked' }, null, 2)
+          retries: typeof log.retryCount === 'number' ? String(log.retryCount) : '0',
+          status: log.status || 'legacy',
+          replayable: log.replayable === true,
+          payload: typeof log.rawBody === 'string' ? log.rawBody : ''
         };
       });
       setMessages(mapped);
@@ -121,11 +152,14 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
     requestGenRef.current++;
     setMessages([]);
     setError(null);
+    setActionError(null);
+    setActionNotice(null);
+    setActionBusyId(null);
     setSelectedIndex(0);
     setLoading(false);
 
     if (activeProjectId && token) {
-      loadData();
+      void loadData();
     } else {
       setIsSimulationEmpty(true);
     }
@@ -138,13 +172,73 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
   const selectedMsg = activeList[selectedIndex] || activeList[0];
 
   const handleCopyPayload = () => {
-    if (selectedMsg) {
+    if (selectedMsg && selectedMsg.payload) {
       navigator.clipboard?.writeText(selectedMsg.payload);
       showToast('Copied');
     }
   };
 
-  const colGrid = '110px 100px 1fr 70px 60px';
+  const handleRetry = async (msg: DisplayMessage) => {
+    if (!token || !activeProjectId || !msg.replayable || actionBusyId) return;
+    const gen = requestGenRef.current;
+    setActionBusyId(msg.rawId);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await retryDeadLetterMessage(msg.rawId, activeProjectId, token);
+      if (gen !== requestGenRef.current) return;
+      setActionNotice('Replay confirmed by broker and queued for asynchronous reprocessing.');
+      showToast('Replay queued');
+      await loadData();
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setMessages([]);
+        setError('Session expired (401). Please sign in again.');
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      setActionError(err?.message || 'Failed to replay dead-letter message.');
+    } finally {
+      if (gen === requestGenRef.current) {
+        setActionBusyId(null);
+      }
+    }
+  };
+
+  const handlePurge = async (msg: DisplayMessage) => {
+    if (!token || !activeProjectId || actionBusyId) return;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const confirmed = window.confirm('Purge this dead-letter record? This action cannot be undone.');
+      if (!confirmed) return;
+    }
+    const gen = requestGenRef.current;
+    setActionBusyId(msg.rawId);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await purgeDeadLetterMessage(msg.rawId, activeProjectId, token);
+      if (gen !== requestGenRef.current) return;
+      setActionNotice('Dead-letter record purged.');
+      showToast('Message purged');
+      await loadData();
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setMessages([]);
+        setError('Session expired (401). Please sign in again.');
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      setActionError(err?.message || 'Failed to purge dead-letter message.');
+    } finally {
+      if (gen === requestGenRef.current) {
+        setActionBusyId(null);
+      }
+    }
+  };
+
+  const colGrid = '110px 110px 1fr 90px 70px 60px';
 
   return (
     <div className="main" style={{ width: '1440px', margin: 'auto' }}>
@@ -153,16 +247,16 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
         <div>
           <div className="pt">Dead-letter queue</div>
           <div style={{ color: 'var(--t2)', marginTop: '4px', whiteSpace: 'nowrap' }}>
-            Unprocessable poison messages rejected by the consumer are routed to{' '}
+            Persisted dead-letter records bridged from{' '}
             <span className="in mono" style={{ padding: '2px 6px', borderRadius: '2px' }}>
-              aegis.audit.dlq
+              aegis.audit.dlq.v2
             </span>
             .
           </div>
         </div>
         <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
           <span className="cap">Last refreshed {lastRefreshed}</span>
-          <button className="sc" onClick={loadData} disabled={loading}>
+          <button className="sc" onClick={loadData} disabled={loading || actionBusyId !== null}>
             {loading ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
@@ -170,12 +264,12 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
 
       {/* Stat card */}
       <div className="card" style={{ width: '320px', display: 'grid', gap: '8px' }}>
-        <span style={{ color: 'var(--t2)', fontWeight: 500 }}>Poison messages</span>
+        <span style={{ color: 'var(--t2)', fontWeight: 500 }}>Persisted records</span>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <span className="kvv">{activeList.length}</span>
           {activeList.length === 0 ? (
             <span className="p" style={{ ['--c' as any]: 'var(--ok)' }}>
-              <i></i>Healthy
+              <i></i>None persisted
             </span>
           ) : (
             <span className="p" style={{ ['--c' as any]: 'var(--med)' }}>
@@ -184,6 +278,17 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
           )}
         </div>
       </div>
+
+      {actionError && (
+        <div className="card" role="alert" style={{ color: 'var(--crit)', padding: '12px 16px' }}>
+          {actionError}
+        </div>
+      )}
+      {actionNotice && (
+        <div className="card" role="status" style={{ color: 'var(--ok)', padding: '12px 16px' }}>
+          {actionNotice}
+        </div>
+      )}
 
       {/* Queue Body */}
       {error ? (
@@ -200,11 +305,11 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
             <ShieldCheckIcon size={40} />
           </span>
           <span className="p" style={{ ['--c' as any]: 'var(--ok)' }}>
-            <i></i>Queue healthy
+            <i></i>No persisted records
           </span>
           <div className="ct">No dead-lettered messages</div>
           <div style={{ color: 'var(--t2)' }}>
-            All telemetry events are being processed without failures.
+            No persisted dead-letter entries were found for this project.
           </div>
         </div>
       ) : (
@@ -216,19 +321,21 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
               <span>Received (UTC)</span>
               <span>Message ID</span>
               <span>Failure reason</span>
-              <span>Retries</span>
+              <span>Status</span>
+              <span>Attempts</span>
               <span>Action</span>
             </div>
 
             {activeList.map((r, i) => (
               <div
-                key={r.id + i}
+                key={r.rawId}
                 className={`tr ${selectedIndex === i && inspectOpen ? 'sel' : ''}`}
                 style={{ gridTemplateColumns: colGrid }}
               >
                 <span>{r.time}</span>
-                <span className="mono">{r.id}</span>
+                <span className="mono" title={r.rawId}>{r.displayId}</span>
                 <span>{r.reason}</span>
+                <span>{r.status}</span>
                 <span>{r.retries}</span>
                 <button
                   type="button"
@@ -244,7 +351,7 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
             ))}
 
             <div className="cap" style={{ marginTop: '16px' }}>
-              Showing {activeList.length} of {activeList.length} messages
+              Showing {activeList.length} of {activeList.length} persisted records
             </div>
           </div>
 
@@ -266,7 +373,7 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
                 <div style={{ display: 'grid', gap: '10px', marginBottom: '16px' }}>
                   <div className="kv">
                     <span style={{ color: 'var(--t3)' }}>Message ID</span>
-                    <span className="mono">{selectedMsg.id}</span>
+                    <span className="mono" title={selectedMsg.rawId}>{selectedMsg.displayId}</span>
                   </div>
                   <div className="kv">
                     <span style={{ color: 'var(--t3)' }}>Received</span>
@@ -277,20 +384,50 @@ export default function DLQMonitor({ activeProjectId, token, onUnauthorized }: D
                     <span>{selectedMsg.reason}</span>
                   </div>
                   <div className="kv">
-                    <span style={{ color: 'var(--t3)' }}>Retries</span>
+                    <span style={{ color: 'var(--t3)' }}>Status</span>
+                    <span>{selectedMsg.status}</span>
+                  </div>
+                  <div className="kv">
+                    <span style={{ color: 'var(--t3)' }}>Attempts</span>
                     <span>{selectedMsg.retries}</span>
                   </div>
                 </div>
 
+                {token && (
+                  <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
+                    <button
+                      type="button"
+                      className="sc sm"
+                      onClick={() => handleRetry(selectedMsg)}
+                      disabled={!selectedMsg.replayable || actionBusyId !== null}
+                    >
+                      {actionBusyId === selectedMsg.rawId ? 'Processing...' : 'Replay'}
+                    </button>
+                    <button
+                      type="button"
+                      className="sc sm"
+                      onClick={() => handlePurge(selectedMsg)}
+                      disabled={actionBusyId !== null}
+                    >
+                      Purge
+                    </button>
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                  <label style={{ margin: 0 }}>Payload (truncated to 2 KB)</label>
-                  <button type="button" className="sc sm" onClick={handleCopyPayload}>
+                  <label style={{ margin: 0 }}>Payload preview (truncated to 2 KB)</label>
+                  <button
+                    type="button"
+                    className="sc sm"
+                    onClick={handleCopyPayload}
+                    disabled={!selectedMsg.payload}
+                  >
                     Copy
                   </button>
                 </div>
 
                 <pre className="in mono" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-                  {selectedMsg.payload}
+                  {selectedMsg.payload || '(no preview available)'}
                 </pre>
               </>
             ) : (

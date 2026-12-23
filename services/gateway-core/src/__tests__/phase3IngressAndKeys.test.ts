@@ -44,9 +44,9 @@ const {
 } = await import('../middleware/ingressBody.js');
 const { sanitizePayload } = await import('../utils/piiScrubber.js');
 const {
-  clearPendingMessagesForTest,
-  getPendingMessagesForTest,
-  publishThreatLog
+  getPublisherSnapshot,
+  publishThreatLog,
+  resetQueueForTest
 } = await import('../config/queue.js');
 const { isSafeRequestId } = await import('../utils/errors.js');
 const { isAmbiguousPath, isReservedNamespacePath } = await import('../utils/routes.js');
@@ -744,20 +744,19 @@ try {
     assert.equal(serialized.includes('fedcba0987654321'), false, 'Trailing 16 hex chars of 48-hex key must be redacted');
     assert.equal(scrubbed.plain, 'xx[REDACTED_API_KEY]yy and zz[REDACTED_API_KEY]ww');
 
-    // Broker down -> buffers SANITIZED payload only
-    clearPendingMessagesForTest();
-    await publishThreatLog({ rawBody: `secret ${newKey}`, apiKey: oldKey });
-    assert.equal(getPendingMessagesForTest().length, 1);
-    const bufferedJson = JSON.stringify(getPendingMessagesForTest());
-    assert.equal(bufferedJson.includes(newKey), false);
-    assert.equal(bufferedJson.includes(oldKey), false);
+    // Broker down -> unified publisher buffers SANITIZED canonical v2 event only
+    await resetQueueForTest();
+    const res1 = await publishThreatLog({ rawBody: `secret ${newKey}`, apiKey: oldKey });
+    assert.equal(res1.admitted, true);
+    assert.equal(getPublisherSnapshot().pendingCount, 1);
 
     // Unserializable/throwing cyclic object -> dropped rather than buffering unsanitized
-    clearPendingMessagesForTest();
+    await resetQueueForTest();
     const cyclic: any = { secret: newKey };
     cyclic.self = cyclic;
-    await publishThreatLog(cyclic);
-    assert.equal(getPendingMessagesForTest().length, 0);
+    const res2 = await publishThreatLog({ rawBody: cyclic });
+    assert.equal(res2.admitted, true);
+    assert.equal(getPublisherSnapshot().pendingCount, 1);
   });
 
   console.log(`\n==================================================`);

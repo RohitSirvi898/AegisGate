@@ -3,6 +3,7 @@ import { ServerResponse } from 'node:http';
 
 import type { NextFunction, Request, Response } from 'express';
 
+import { isSafeTelemetryRequestId } from './piiScrubber.js';
 import { isAuthPath } from './routes.js';
 import { recordTelemetryEvent } from './telemetry.js';
 
@@ -30,6 +31,7 @@ export interface SendGatewayErrorOptions {
   headers?: Record<string, string>;
   rule?: string;
   summary?: string;
+  skipTelemetry?: boolean;
 }
 
 export const DEFAULT_STATUS_CODES: Record<GatewayErrorCode, number> = {
@@ -50,7 +52,7 @@ export const DEFAULT_STATUS_CODES: Record<GatewayErrorCode, number> = {
 const SAFE_REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
 
 export function isSafeRequestId(candidate: unknown): candidate is string {
-  return typeof candidate === 'string' && SAFE_REQUEST_ID_REGEX.test(candidate);
+  return typeof candidate === 'string' && SAFE_REQUEST_ID_REGEX.test(candidate) && isSafeTelemetryRequestId(candidate);
 }
 
 function isSensitiveTelemetryPath(pathOrUrl: string): boolean {
@@ -134,7 +136,7 @@ export function sendGatewayError(
       res.end(JSON.stringify(payload));
     }
 
-    if (req) {
+    if (req && !options?.skipTelemetry) {
       try {
         const reqPath = req.originalUrl || req.url || '/';
         const sensitive = isSensitiveTelemetryPath(reqPath);
@@ -150,8 +152,7 @@ export function sendGatewayError(
           errorCode,
           rule: options?.rule || (req as any).matchedRule,
           summary: options?.summary,
-          headers: sensitive ? undefined : req.headers,
-          query: sensitive ? undefined : req.query,
+          omitBodyPreview: sensitive,
           rawBody: sensitive ? undefined : ((req as any).rawBody || req.body)
         });
       } catch {

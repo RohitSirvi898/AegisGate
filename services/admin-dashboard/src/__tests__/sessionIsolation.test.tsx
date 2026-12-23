@@ -617,6 +617,89 @@ async function main() {
     await view.unmount();
   });
 
+  await test('R41: DLQMonitor wires retry/purge to actual _id and drops stale action completion on project change', async () => {
+    const rowId = '66f000000000000000000001';
+    let retryDeferred = createDeferred<Response>();
+    const calledUrls: string[] = [];
+    const origConfirm = (window as any).confirm;
+    (window as any).confirm = () => true;
+
+    fetchHandler = async (input, init) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      calledUrls.push(`${method} ${url}`);
+      if (url.endsWith('/api/v1/analytics/dlq') && method === 'GET') {
+        return new Response(
+          JSON.stringify([
+            {
+              _id: rowId,
+              projectId: 'proj_a',
+              timestamp: '2026-12-23T12:00:00.000Z',
+              errorReason: 'db_write_failed',
+              retryCount: 3,
+              status: 'pending',
+              replayable: true,
+              rawBody: 'safe preview'
+            }
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes(`/dlq/${rowId}/retry`)) {
+        return retryDeferred.promise;
+      }
+      if (url.includes(`/dlq/${rowId}`) && method === 'DELETE') {
+        return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const view = await renderInto(
+      React.createElement(ToastProvider, null,
+        React.createElement(DLQMonitor, { activeProjectId: 'proj_a', token: 'tok_a' })
+      )
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const findBtn = (label: string) =>
+      Array.from(view.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === label) as HTMLButtonElement | undefined;
+
+    const replayBtn = findBtn('Replay');
+    assert.ok(replayBtn && !replayBtn.disabled, 'Replay button must be enabled for replayable v2 row');
+
+    // Start retry on proj_a, then switch to proj_b before it resolves
+    await act(async () => {
+      replayBtn.click();
+    });
+    assert.ok(calledUrls.some((u) => u.includes(`POST`) && u.includes(`/dlq/${rowId}/retry`)));
+
+    await view.rerender(
+      React.createElement(ToastProvider, null,
+        React.createElement(DLQMonitor, { activeProjectId: 'proj_b', token: 'tok_a' })
+      )
+    );
+    await act(async () => {
+      retryDeferred.resolve(new Response(JSON.stringify({ success: true, status: 'queued' }), { status: 202, headers: { 'Content-Type': 'application/json' } }));
+      await flushMicrotasks();
+    });
+    assert.equal(view.container.textContent?.includes('Replay confirmed by broker'), false, 'Stale retry notice must not appear after project change');
+
+    // Purge works when confirmed on active project
+    retryDeferred = createDeferred<Response>();
+    await act(async () => {
+      const purgeBtn = findBtn('Purge');
+      assert.ok(purgeBtn && !purgeBtn.disabled);
+      purgeBtn.click();
+      await flushMicrotasks();
+    });
+    assert.ok(calledUrls.some((u) => u.includes(`DELETE`) && u.includes(`/dlq/${rowId}`)));
+
+    (window as any).confirm = origConfirm;
+    await view.unmount();
+  });
+
   console.log(`\n==================================================`);
   console.log(`Frontend Regression Tests: ${passed} passed, ${failed} failed`);
   console.log(`==================================================\n`);

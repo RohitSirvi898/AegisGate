@@ -22,16 +22,12 @@ import {
 import { DEFAULT_STATUS_CODES, sendGatewayError } from '../utils/errors.js';
 import { getClientIp, isIpInCidr, normalizeClientIp, truncateIpv6To64 } from '../utils/ip.js';
 import { isPrivateOrReservedIp, validateTargetUrl } from '../utils/ssrf.js';
+import { resetQueueForTest } from '../config/queue.js';
+import { sanitizePayload } from '../utils/piiScrubber.js';
 import {
-  clearTelemetryBuffer,
   getTelemetryBufferSize,
   getTelemetryDroppedTotal,
-  isLuhnValid,
-  recordTelemetryEvent,
-  sanitizeBody,
-  sanitizeHeaders,
-  sanitizeQuery,
-  TELEMETRY_BUFFER_MAX
+  recordTelemetryEvent
 } from '../utils/telemetry.js';
 
 console.log('🧪 Starting AegisGate PRD v2.1 Hardening Tests...\n');
@@ -292,57 +288,31 @@ assert.equal(unlistedRes.headers['x-aegis-cache'], 'BYPASS', 'Requests with unli
 console.log('✅ Response caching eligibility and key generation tests passed!');
 
 // Test 6: Pre-Queue PII Redaction & Bounded Buffer
-console.log('\n--- TEST 6: Pre-Queue PII Redaction & Bounded Buffer ---');
+console.log('\n--- TEST 6: Pre-Queue PII Redaction & Bounded Buffer (v2 unified publisher) ---');
 
-const rawHeaders = {
-  'Host': 'api.aegisgate.io',
-  'User-Agent': 'Mozilla/5.0',
-  'Content-Type': 'application/json',
-  'Authorization': 'Bearer super_secret_jwt',
-  'Cookie': 'auth_token=12345',
-  'X-Aegis-Api-Key': 'ag_secret_key_999',
-  'X-Custom-Header': 'forbidden'
-};
-const scrubbedHeaders = sanitizeHeaders(rawHeaders);
-assert.equal(scrubbedHeaders['host'], 'api.aegisgate.io');
-assert.equal(scrubbedHeaders['user-agent'], 'Mozilla/5.0');
-assert.equal(scrubbedHeaders['content-type'], 'application/json');
-assert.equal(scrubbedHeaders['authorization'], undefined, 'Authorization header must be stripped');
-assert.equal(scrubbedHeaders['cookie'], undefined, 'Cookie header must be stripped');
-assert.equal(scrubbedHeaders['x-aegis-api-key'], undefined, 'X-Aegis-Api-Key must be stripped');
-assert.equal(scrubbedHeaders['x-custom-header'], undefined, 'Non-whitelisted headers must be stripped');
-
-const queryObj = { user: 'rohit', password: 'myPassword123', token: 'xyz987', page: '2' };
-const sanitizedQuery = sanitizeQuery(queryObj) as Record<string, any>;
-assert.equal(sanitizedQuery['user'], 'rohit');
-assert.equal(sanitizedQuery['page'], '2');
-assert.equal(sanitizedQuery['password'], '[REDACTED]');
-assert.equal(sanitizedQuery['token'], '[REDACTED]');
-
-assert.ok(isLuhnValid('4111111111111111'), 'Valid Visa number must pass Luhn');
-assert.ok(!isLuhnValid('4111111111111112'), 'Invalid number must fail Luhn');
-
-const sensitiveJson = {
+const sensitiveObj = {
   user: 'alice',
   password: 'superSecretPassword',
   apiKey: 'key_123456789',
   ssn: '123-45-6789',
   email: 'alice@example.com',
+  slackWebhookUrl: 'https://hooks.slack.com/services/T0/B0/SECRET',
   details: {
     credit_card: '4111-1111-1111-1111',
     token: 'token_abc'
   }
 };
-const sanitizedJsonStr = sanitizeBody(sensitiveJson)!;
+const sanitizedJsonStr = JSON.stringify(sanitizePayload(sensitiveObj));
 assert.ok(!sanitizedJsonStr.includes('superSecretPassword'));
 assert.ok(!sanitizedJsonStr.includes('key_123456789'));
 assert.ok(!sanitizedJsonStr.includes('123-45-6789'));
 assert.ok(!sanitizedJsonStr.includes('alice@example.com'));
+assert.ok(!sanitizedJsonStr.includes('hooks.slack.com'));
 assert.ok(!sanitizedJsonStr.includes('4111-1111-1111-1111'));
 assert.ok(sanitizedJsonStr.includes('[REDACTED]'));
 
 const rawText = 'Contact bob@corp.com with SSN 000-12-3456 and Card 4111111111111111';
-const sanitizedText = sanitizeBody(rawText)!;
+const sanitizedText = sanitizePayload(rawText) as string;
 assert.ok(!sanitizedText.includes('bob@corp.com'));
 assert.ok(!sanitizedText.includes('000-12-3456'));
 assert.ok(!sanitizedText.includes('4111111111111111'));
@@ -350,11 +320,11 @@ assert.ok(sanitizedText.includes('[REDACTED_EMAIL]'));
 assert.ok(sanitizedText.includes('[REDACTED_SSN]'));
 assert.ok(sanitizedText.includes('[REDACTED_CARD]'));
 
-clearTelemetryBuffer();
+await resetQueueForTest();
 assert.equal(getTelemetryBufferSize(), 0);
 assert.equal(getTelemetryDroppedTotal(), 0);
 
-for (let i = 0; i < TELEMETRY_BUFFER_MAX + 5; i++) {
+for (let i = 0; i < 1005; i++) {
   recordTelemetryEvent({
     requestId: `req-${i}`,
     timestamp: new Date().toISOString(),
@@ -365,8 +335,8 @@ for (let i = 0; i < TELEMETRY_BUFFER_MAX + 5; i++) {
   });
 }
 
-assert.equal(getTelemetryBufferSize(), TELEMETRY_BUFFER_MAX, 'Buffer size must be capped at 1,000');
-assert.equal(getTelemetryDroppedTotal(), 5, 'Exactly 5 oldest events must be dropped');
+assert.equal(getTelemetryBufferSize(), 1000, 'Buffer size must be capped at 1,000');
+assert.equal(getTelemetryDroppedTotal(), 5, 'Drop-new must drop exactly 5 excess events');
 
 console.log('✅ Pre-queue telemetry redaction and bounded buffer tests passed!');
 

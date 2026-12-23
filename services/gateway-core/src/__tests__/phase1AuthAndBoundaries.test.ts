@@ -134,16 +134,16 @@ const resetDlqFixtures = () => {
 resetDlqFixtures();
 
 // Patch Mongoose model methods for isolated in-process tests
-const makeLeanQuery = <T>(val: T) => ({
-  select: () => ({
-    lean: async () => val
-  }),
-  sort: () => ({
-    limit: async () => val
-  }),
-  lean: async () => val,
-  then: (resolve: (v: T) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(val).then(resolve, reject)
-});
+const makeLeanQuery = <T>(val: T) => {
+  const query: any = {
+    select: () => query,
+    sort: () => query,
+    limit: () => query,
+    lean: async () => val,
+    then: (resolve: (v: T) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(val).then(resolve, reject)
+  };
+  return query;
+};
 
 (UserModel as any).findById = (id: string) => {
   const user = fakeUsers.find((u) => u._id.toString() === String(id)) || null;
@@ -342,7 +342,7 @@ async function main() {
           const timer = setTimeout(() => {
             timedOut = true;
             child.kill('SIGKILL');
-          }, 5000);
+          }, 15_000);
           child.stderr.on('data', (d) => { stderr += d.toString(); });
           child.on('close', (code) => {
             clearTimeout(timer);

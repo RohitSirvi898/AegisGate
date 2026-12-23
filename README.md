@@ -269,6 +269,15 @@ All gateway-generated rejections return uniform JSON and set the `X-Request-Id` 
 * **RFC 9111 & downstream boundary**: Only complete `200` responses with explicit `Cache-Control: public` and positive `max-age`/`s-maxage` (no `no-store`/`private`/`no-cache`/`Set-Cookie`/compression/unsupported `Vary`) are cached. All authenticated data-plane responses emit downstream `Cache-Control: private, no-store` (`X-Aegis-Cache: HIT|MISS|BYPASS`).
 * **Native upstream adapter & breaker/bulkhead**: Forwarding uses native `node:http`/`node:https` for synchronous `ClientRequest` cancellation before socket assignment, connect timeout (`UPSTREAM_CONNECT_TIMEOUT_MS`, default `2000ms`), and absolute response deadline (`UPSTREAM_TIMEOUT_MS`, default `5000ms`). Circuit breaker tracks generation-aware consecutive failures per canonical origin (`BREAKER_FAILURE_THRESHOLD=5`, `BREAKER_COOLDOWN_MS=30000`, `MAX_INFLIGHT_PER_UPSTREAM=100`, `MAX_INFLIGHT_GLOBAL=256`, `MAX_TRACKED_ORIGINS=1024`, `ORIGIN_IDLE_RETENTION_MS=600000`). Only one synthetic `GET /` probe runs during `HALF_OPEN`.
 
+### Reliable Telemetry, RabbitMQ v2 Topology & DLQ Cutover (Phase 5)
+* **Isolated v2 topology** (shared between `gateway-core` and `async-audit-worker`):
+  * Exchanges (durable `direct`): `aegis_security_bus.v2`, `aegis_dlx.v2`
+  * Queues (durable, `x-overflow: reject-publish`): `aegis.audit.v2` (`AUDIT_QUEUE_MAX_LENGTH=100000`, `AUDIT_QUEUE_MAX_BYTES=134217728`), `aegis.audit.dlq.v2` (`DLQ_QUEUE_MAX_LENGTH=10000`, `DLQ_QUEUE_MAX_BYTES=67108864`)
+  * Bindings: `audit.v2` -> `aegis.audit.v2`, `dlq.v2` -> `aegis.audit.dlq.v2`
+* **Delivery semantics**: **at-least-once** delivery of broker-confirmed events with idempotent MongoDB records (`(projectId, eventId)` unique partial indexes on `audit_logs`/`threat_logs`, `contentFingerprint` conflict check excluding `replayGeneration`, `deadLetterId` unique partial index on `dead_letters`). Not exactly-once. In-memory best-effort telemetry drops on saturation/outage/crash.
+* **Ingest & DLQ endpoints**: `POST /api/v1/analytics/telemetry` returns `202` only after broker confirmation (`503` otherwise). `GET /api/v1/analytics/dlq` lists owner-scoped allowlisted DTOs (pending/retrying v2 + legacy rows). `POST /api/v1/analytics/dlq/:id/retry` uses atomic CAS claims with bounded `30s` leases, max `3` manual replay generations, and distinct definite vs ambiguous (`broker_confirmation_ambiguous`) responses; `DELETE /api/v1/analytics/dlq/:id` blocks active/ambiguous claims (`409`) and tombstones v2 rows (`purged`).
+* **Legacy v1 cutover**: v2 does **not** delete, redeclare, or auto-replay legacy v1 queues (`aegis.audit`, `aegis.audit.dlq`, `blocked_threats_queue`). To cut over in an operator-approved maintenance window: (1) stop old writers/consumers, (2) inspect v1 queue depths and back up broker/MongoDB data, (3) start v2 gateway/worker, and (4) drain/migrate historical v1 backlogs separately if needed.
+
 ---
 
 ## 🧪 Automated Test Suite & Verification
