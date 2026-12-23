@@ -278,6 +278,12 @@ All gateway-generated rejections return uniform JSON and set the `X-Request-Id` 
 * **Ingest & DLQ endpoints**: `POST /api/v1/analytics/telemetry` returns `202` only after broker confirmation (`503` otherwise). `GET /api/v1/analytics/dlq` lists owner-scoped allowlisted DTOs (pending/retrying v2 + legacy rows). `POST /api/v1/analytics/dlq/:id/retry` uses atomic CAS claims with bounded `30s` leases, max `3` manual replay generations, and distinct definite vs ambiguous (`broker_confirmation_ambiguous`) responses; `DELETE /api/v1/analytics/dlq/:id` blocks active/ambiguous claims (`409`) and tombstones v2 rows (`purged`).
 * **Legacy v1 cutover**: v2 does **not** delete, redeclare, or auto-replay legacy v1 queues (`aegis.audit`, `aegis.audit.dlq`, `blocked_threats_queue`). To cut over in an operator-approved maintenance window: (1) stop old writers/consumers, (2) inspect v1 queue depths and back up broker/MongoDB data, (3) start v2 gateway/worker, and (4) drain/migrate historical v1 backlogs separately if needed.
 
+### Operational Correctness, Metrics, Enforcement & Retention (Phase 7A)
+* **Operator-only data-plane latency (`GET /api/v1/admin/metrics`)**: Records completed authenticated data-plane requests **only** (excludes control-plane, health-check, and unauthenticated requests). Returns `{ p50, p95, p99, sampleCount, scope: 'total_request_latency_including_upstream' }` with `null` quantiles when `sampleCount === 0`. Removed global latency stats from tenant `GET /api/v1/analytics/telemetry`.
+* **Effective security enforcement**: The signature tripwire is **always enforcing** (coarse SQLi/XSS filter — not a full WAF). Legacy project fields `dryRun` and `enableLLMAudit` are retained strictly as deprecated compatibility fields and **cannot** disable enforcement.
+* **Dashboard API URL (`VITE_GATEWAY_URL`)**: For local development the dashboard falls back to `http://localhost:8080`. For deployed environments, explicitly set `VITE_GATEWAY_URL` at build time to the reachable HTTPS gateway origin so browsers do not silently target `localhost`.
+* **Retention proposal (not auto-activated)**: Existing `audit_logs` uses a 30-day TTL index (`createdAt`). Proposed policy for operator approval: retain `audit_logs` 30d, `threat_logs` 90d, and DLQ tombstones (`replayed`/`purged`) at least through broker replay window; **never** auto-expire `pending` or `retrying` DLQ records.
+
 ---
 
 ## 🧪 Automated Test Suite & Verification

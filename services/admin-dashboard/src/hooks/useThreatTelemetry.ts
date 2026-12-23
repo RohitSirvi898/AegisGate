@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   ApiError,
+  fetchAdminMetrics,
   fetchCircuitBreakers,
   fetchJailedIpsPage,
   fetchTelemetry,
@@ -9,6 +10,7 @@ import {
   type JailedIpRecord,
   type JailedIpsPageResponse,
   type LatencyOverhead,
+  type OperatorMetricsResponse,
   type TelemetryResponse,
   type TelemetryStats
 } from '../services/api';
@@ -28,6 +30,7 @@ export interface ThreatRecord {
   attackType?: string;
   rule?: string;
   action?: string;
+  classificationVerified?: boolean;
 }
 
 export interface PrototypeJailItem {
@@ -59,7 +62,17 @@ export const formatJailedIps = (ips: JailedIpRecord[] | unknown): PrototypeJailI
 
   return list.map((item) => {
     const ip = item.ip || item.clientIp || 'Unknown IP';
-    const ttlSec = item.ttlRemaining ?? item.ttl ?? 300;
+    const rawTtl = item.ttlRemaining ?? item.ttl;
+    if (rawTtl === -1) {
+      return {
+        ip,
+        timeRemaining: 'Persistent',
+        pct: 100,
+        trigger: item.trigger || 'Rate limit / Signature rule',
+        lastRequest: item.lastRequest || 'Blocked at edge'
+      };
+    }
+    const ttlSec = typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl >= 0 ? rawTtl : 0;
     const mins = Math.floor(ttlSec / 60);
     const secs = ttlSec % 60;
     const timeRemaining = `${mins}m ${secs < 10 ? '0' : ''}${secs}s`;
@@ -94,6 +107,20 @@ const EMPTY_STATS: TelemetryStats = {
   overhead: undefined
 };
 
+function isValidLatencyPayload(raw: unknown): raw is LatencyOverhead {
+  if (!raw || typeof raw !== 'object') return false;
+  const l = raw as Record<string, unknown>;
+  if (typeof l.sampleCount !== 'number' || !Number.isInteger(l.sampleCount) || l.sampleCount < 0) return false;
+  const okVal = (v: unknown) => v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  if (!okVal(l.p50) || !okVal(l.p95) || !okVal(l.p99)) return false;
+  if (l.sampleCount === 0 && (l.p50 !== null || l.p95 !== null || l.p99 !== null)) return false;
+  if (l.sampleCount > 0) {
+    if (l.p50 === null || l.p95 === null || l.p99 === null) return false;
+    if ((l.p50 as number) > (l.p95 as number) || (l.p95 as number) > (l.p99 as number)) return false;
+  }
+  return true;
+}
+
 export const useThreatTelemetry = (
   activeProjectId: string | null,
   token: string | null,
@@ -102,6 +129,7 @@ export const useThreatTelemetry = (
 ) => {
   const [threats, setThreats] = useState<ThreatRecord[]>([]);
   const [stats, setStats] = useState<TelemetryStats>(EMPTY_STATS);
+  const [metricsError, setMetricsError] = useState<boolean>(false);
   const [circuitBreakers, setCircuitBreakers] = useState<CircuitBreakerRecord[]>([]);
   const [jailedList, setJailedList] = useState<PrototypeJailItem[]>([]);
   const [jailedIpsTruncated, setJailedIpsTruncated] = useState<boolean>(false);
@@ -137,6 +165,7 @@ export const useThreatTelemetry = (
   useEffect(() => {
     setThreats([]);
     setStats(EMPTY_STATS);
+    setMetricsError(false);
     setError(null);
     if (!token || userRole !== 'operator') {
       setCircuitBreakers([]);
@@ -215,15 +244,21 @@ export const useThreatTelemetry = (
             ? fetchJailedIpsPage(currentToken)
             : Promise.resolve(null);
 
-        const [telemetryResult, breakersResult, jailedResult] = await Promise.allSettled([
+        const metricsPromise: Promise<OperatorMetricsResponse | null> =
+          isOperator
+            ? fetchAdminMetrics(currentToken)
+            : Promise.resolve(null);
+
+        const [telemetryResult, breakersResult, jailedResult, metricsResult] = await Promise.allSettled([
           telemetryPromise,
           breakersPromise,
-          jailedPromise
+          jailedPromise,
+          metricsPromise
         ]);
 
         if (!isMounted || gen !== requestGeneration) return;
 
-        const results = [telemetryResult, breakersResult, jailedResult];
+        const results = [telemetryResult, breakersResult, jailedResult, metricsResult];
 
         for (const res of results) {
           if (res.status === 'rejected') {
@@ -265,6 +300,11 @@ export const useThreatTelemetry = (
           const msg = `Sync paused (rate limited). Resuming in ${retryAfterSec}s...`;
           setConnectionStatus('rate_limited');
           setError(msg);
+          if (isOperator) {
+            // Do not leave previously fetched latency values displayed as current during 429.
+            setStats((prev) => ({ ...prev, overhead: undefined }));
+            setMetricsError(true);
+          }
           nextDelayMs = retryAfterSec * 1000;
           resolvePendingRefetches({ ok: false, message: msg });
           return;
@@ -279,13 +319,13 @@ export const useThreatTelemetry = (
           if (telemetryResult.value) {
             const data = telemetryResult.value;
             setThreats(data.logs && data.logs.length > 0 ? data.logs : []);
-            setStats({
+            setStats((prev) => ({
               totalBlocks: data.totalBlocks || 0,
               criticalCount: data.criticalCount || 0,
               highCount: data.highCount || 0,
               tripwireCount: data.tripwireCount || data.tripwireBlocks || 0,
-              overhead: data.overhead
-            });
+              overhead: isOperator ? prev.overhead : undefined
+            }));
             telemetrySucceeded = true;
           }
         } else {
@@ -293,6 +333,16 @@ export const useThreatTelemetry = (
         }
 
         if (isOperator) {
+          if (metricsResult.status === 'fulfilled' && isValidLatencyPayload(metricsResult.value?.latency)) {
+            setStats((prev) => ({ ...prev, overhead: metricsResult.value!.latency }));
+            setMetricsError(false);
+            adminSucceeded = true;
+          } else {
+            // R43: Clear stale metrics on 403/503/malformed response and mark failure separately from 0 samples.
+            setStats((prev) => ({ ...prev, overhead: undefined }));
+            setMetricsError(true);
+            adminFailed = true;
+          }
           if (breakersResult.status === 'fulfilled') {
             setCircuitBreakers(breakersResult.value || []);
             adminSucceeded = true;
@@ -318,10 +368,15 @@ export const useThreatTelemetry = (
           setConnectionStatus('connected');
           setError(msg);
           resolvePendingRefetches({ ok: false, partial: true, message: msg });
-        } else if (anySuccess) {
+        } else if (anySuccess && !anyFailure) {
           setConnectionStatus('connected');
           setError(null);
           resolvePendingRefetches({ ok: true });
+        } else if (anySuccess && anyFailure) {
+          const msg = 'Telemetry partially refreshed (one or more endpoints unavailable).';
+          setConnectionStatus('connected');
+          setError(msg);
+          resolvePendingRefetches({ ok: false, partial: true, message: msg });
         } else if (anyFailure) {
           const msg = 'Failed to retrieve telemetry from gateway.';
           setConnectionStatus('reconnecting');
@@ -418,6 +473,7 @@ export const useThreatTelemetry = (
   return {
     threats,
     stats,
+    metricsError,
     circuitBreakers,
     setCircuitBreakers,
     jailedIps: jailedList,

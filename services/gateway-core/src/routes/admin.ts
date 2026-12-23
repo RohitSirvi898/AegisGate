@@ -4,6 +4,7 @@ import { getAllCircuitBreakers } from '../middleware/circuitBreaker.js';
 import { getJailedIpsStrict, unbanIpStrict, validateJailIpIdentity } from '../middleware/ipJail.js';
 import { requireAuth, requireOperator, type AuthRequest } from '../middleware/requireAuth.js';
 import { getOrSetRequestId } from '../utils/errors.js';
+import { latencyTracker } from '../utils/latencyTracker.js';
 import { sanitizeAuditPath } from '../utils/routes.js';
 
 const adminRouter = Router();
@@ -194,6 +195,36 @@ adminRouter.delete('/jail/:ip', async (req: AuthRequest, res: Response) => {
     return res.status(503).json({
       error: 'auth_backend_unavailable',
       message: 'Failed to unban IP address due to backend unavailability.',
+      requestId: getOrSetRequestId(req, res)
+    });
+  }
+});
+
+adminRouter.get('/metrics', async (req: AuthRequest, res: Response) => {
+  try {
+    const q = latencyTracker.getQuantiles();
+    const hasSamples = q.sampleCount > 0;
+    logAdminAction(req, res, {
+      action: 'read_metrics',
+      outcome: 'allowed',
+      statusCode: 200,
+      target: `samples=${q.sampleCount}`
+    });
+    return res.status(200).json({
+      success: true,
+      latency: {
+        p50: hasSamples ? q.p50 : null,
+        p95: hasSamples ? q.p95 : null,
+        p99: hasSamples ? q.p99 : null,
+        sampleCount: q.sampleCount,
+        scope: 'total_request_latency_including_upstream'
+      }
+    });
+  } catch (err: any) {
+    console.error('❌ Failed to retrieve latency metrics:', err?.name || 'Error');
+    return res.status(500).json({
+      error: 'Internal Server Error',
+      message: 'Failed to retrieve data-plane latency metrics.',
       requestId: getOrSetRequestId(req, res)
     });
   }

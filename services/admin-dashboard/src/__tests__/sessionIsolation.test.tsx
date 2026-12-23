@@ -23,6 +23,9 @@ const { act } = React;
 const { createRoot } = await import('react-dom/client');
 
 const { ToastProvider } = await import('../context/ToastContext');
+const { AuthProvider } = await import('../context/AuthContext');
+const { MemoryRouter } = await import('react-router-dom');
+const { default: Dashboard } = await import('../components/Dashboard');
 const { default: TenantProvisioning } = await import('../components/TenantProvisioning');
 const { default: ProjectSettings } = await import('../components/ProjectSettings');
 const { default: DLQMonitor } = await import('../components/DLQMonitor');
@@ -697,6 +700,208 @@ async function main() {
     assert.ok(calledUrls.some((u) => u.includes(`DELETE`) && u.includes(`/dlq/${rowId}`)));
 
     (window as any).confirm = origConfirm;
+    await view.unmount();
+  });
+
+  await test('Phase 7A.2: useThreatTelemetry clears stale operator metrics on HTTP 429 and validates payload', async () => {
+    let phase: 'ok' | 'rate_limited' = 'ok';
+    fetchHandler = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/admin/metrics')) {
+        if (phase === 'rate_limited') {
+          return new Response('rate limited', { status: 429, headers: { 'Retry-After': '15' } });
+        }
+        return new Response(
+          JSON.stringify({ success: true, latency: { p50: 10, p95: 42.5, p99: 80, sampleCount: 12 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/analytics/telemetry')) {
+        return new Response(
+          JSON.stringify({ totalBlocks: 250, criticalCount: 30, highCount: 40, tripwireCount: 0, logs: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/admin/circuit-breakers')) {
+        return new Response(JSON.stringify({ circuitBreakers: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/v1/admin/jailed-ips')) {
+        return new Response(JSON.stringify({ jailedIps: [], truncated: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    let hookState: ReturnType<typeof useThreatTelemetry> | null = null;
+    function Harness() {
+      hookState = useThreatTelemetry('proj_m', 'tok_op', 'operator');
+      return React.createElement('div', null, hookState.metricsError ? 'metrics-err' : String(hookState.stats.overhead?.p95 ?? 'none'));
+    }
+
+    const view = await renderInto(React.createElement(Harness));
+    await act(async () => { await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead?.p95, 42.5);
+    assert.equal(hookState!.metricsError, false);
+
+    phase = 'rate_limited';
+    let refRes: any;
+    await act(async () => {
+      refRes = await hookState!.refetch();
+      await flushMicrotasks();
+    });
+    assert.equal(refRes.ok, false);
+    assert.equal(hookState!.stats.overhead, undefined, 'Stale latency must be cleared on HTTP 429');
+    assert.equal(hookState!.metricsError, true, 'metricsError must be true on HTTP 429');
+    await view.unmount();
+  });
+
+  await test('Phase 7A.2: useThreatTelemetry handles metrics 403, 503, malformed payloads, 401, and operator→tenant transition', async () => {
+    let metricsResponseFactory = () =>
+      new Response(
+        JSON.stringify({ success: true, latency: { p50: 5, p95: 15, p99: 30, sampleCount: 4 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    let metricsCallCount = 0;
+
+    fetchHandler = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/admin/metrics')) {
+        metricsCallCount += 1;
+        return metricsResponseFactory();
+      }
+      if (url.includes('/api/v1/analytics/telemetry')) {
+        return new Response(
+          JSON.stringify({ totalBlocks: 10, criticalCount: 1, highCount: 2, tripwireCount: 1, logs: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/admin/circuit-breakers')) {
+        return new Response(JSON.stringify({ circuitBreakers: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/v1/admin/jailed-ips')) {
+        return new Response(JSON.stringify({ jailedIps: [], truncated: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    let hookState: ReturnType<typeof useThreatTelemetry> | null = null;
+    let role: 'operator' | 'tenant' = 'operator';
+    let unauthorizedCount = 0;
+    function Harness({ currentRole }: { currentRole: 'operator' | 'tenant' }) {
+      hookState = useThreatTelemetry('proj_m2', 'tok_op2', currentRole, () => { unauthorizedCount += 1; });
+      return React.createElement('div', null, hookState.metricsError ? 'err' : 'ok');
+    }
+
+    const view = await renderInto(React.createElement(Harness, { currentRole: role }));
+    await act(async () => { await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead?.sampleCount, 4);
+    assert.equal(hookState!.metricsError, false);
+
+    // HTTP 403 clears metrics and sets metricsError
+    metricsResponseFactory = () => new Response('forbidden', { status: 403 });
+    await act(async () => { await hookState!.refetch(); await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead, undefined);
+    assert.equal(hookState!.metricsError, true);
+
+    // Recovery to valid zero-sample response clears metricsError
+    metricsResponseFactory = () =>
+      new Response(
+        JSON.stringify({ success: true, latency: { p50: null, p95: null, p99: null, sampleCount: 0 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    await act(async () => { await hookState!.refetch(); await flushMicrotasks(); });
+    assert.equal(hookState!.metricsError, false);
+    assert.equal(hookState!.stats.overhead?.sampleCount, 0);
+
+    // HTTP 503 clears metrics and sets metricsError
+    metricsResponseFactory = () => new Response('unavailable', { status: 503 });
+    await act(async () => { await hookState!.refetch(); await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead, undefined);
+    assert.equal(hookState!.metricsError, true);
+
+    // Malformed payload (non-null quantile with sampleCount 0) is rejected
+    metricsResponseFactory = () =>
+      new Response(
+        JSON.stringify({ success: true, latency: { p50: 12, p95: 20, p99: 30, sampleCount: 0 } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    await act(async () => { await hookState!.refetch(); await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead, undefined);
+    assert.equal(hookState!.metricsError, true);
+
+    // HTTP 401 on metrics invokes onUnauthorized
+    metricsResponseFactory = () => new Response('unauthorized', { status: 401 });
+    await act(async () => { await hookState!.refetch(); await flushMicrotasks(); });
+    assert.ok(unauthorizedCount >= 1, `Expected onUnauthorized to be called, got ${unauthorizedCount}`);
+
+    // Operator -> tenant role transition stops polling /api/v1/admin/metrics and clears metrics
+    const beforeCalls = metricsCallCount;
+    role = 'tenant';
+    await view.rerender(React.createElement(Harness, { currentRole: role }));
+    await act(async () => { await flushMicrotasks(); });
+    assert.equal(hookState!.stats.overhead, undefined);
+    assert.equal(metricsCallCount, beforeCalls, 'Tenant role must not poll /api/v1/admin/metrics');
+
+    await view.unmount();
+  });
+
+  await test('Phase 7A.2: Dashboard renders authoritative backend KPIs (250/30/0) instead of latest-50 counts (50/5/1)', async () => {
+    const fiftyLogs = Array.from({ length: 50 }, (_, i) => ({
+      _id: `66f0000000000000000001${String(i).padStart(2, '0')}`,
+      projectId: '66f0000000000000000000aa',
+      clientIp: '',
+      endpoint: '',
+      method: '',
+      timestamp: '',
+      rawBody: '',
+      attackVector: i === 0 ? 'SQLi legacy keyword' : 'other',
+      severity: i < 5 ? 'CRITICAL' : 'HIGH',
+      summary: '',
+      classificationVerified: false
+    }));
+
+    dom.window.localStorage.setItem('aegis_token', 'tok_kpi_test');
+    dom.window.localStorage.setItem('aegis_user', JSON.stringify({ id: 'u1', email: 't@example.test', role: 'tenant' }));
+
+    fetchHandler = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/v1/projects')) {
+        return new Response(
+          JSON.stringify([{ _id: '66f0000000000000000000aa', projectName: 'KPI Test', dryRun: false, enableLLMAudit: false, slackWebhookUrl: '', discordWebhookUrl: '' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/analytics/telemetry')) {
+        return new Response(
+          JSON.stringify({ totalBlocks: 250, criticalCount: 30, highCount: 40, tripwireCount: 0, logs: fiftyLogs }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    const view = await renderInto(
+      React.createElement(MemoryRouter, null,
+        React.createElement(AuthProvider, null,
+          React.createElement(ToastProvider, null,
+            React.createElement(Dashboard)
+          )
+        )
+      )
+    );
+    await act(async () => { await flushMicrotasks(); });
+    await act(async () => { await flushMicrotasks(); });
+
+    const kvvValues = Array.from(view.container.querySelectorAll('.kvv')).map((el) => el.textContent?.trim());
+    assert.ok(kvvValues.includes('250'), `Expected total KPI 250, got ${JSON.stringify(kvvValues)}`);
+    assert.ok(kvvValues.includes('30'), `Expected critical KPI 30, got ${JSON.stringify(kvvValues)}`);
+    assert.ok(kvvValues.includes('0'), `Expected tripwire KPI 0, got ${JSON.stringify(kvvValues)}`);
+    assert.equal(kvvValues.includes('50'), false, 'Must not display latest-50 count as total');
+    assert.equal(kvvValues.includes('5'), false, 'Must not display latest-50 critical count');
+    assert.equal(kvvValues.includes('1'), false, 'Must not display unverified legacy tripwire count');
+    assert.ok(view.container.textContent?.includes('Unverified'), 'Unverified classification must be shown');
+
+    dom.window.localStorage.removeItem('aegis_token');
+    dom.window.localStorage.removeItem('aegis_user');
     await view.unmount();
   });
 

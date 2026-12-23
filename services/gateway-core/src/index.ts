@@ -141,12 +141,10 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   const httpsAgent = appOptions?.testHttpsAgent ?? ssrfHttpsAgent;
   const allowedOrigins = getAllowedCorsOrigins();
 
-  app.use((req: Request, res: Response, next: NextFunction): void => {
-    const startHr = process.hrtime.bigint();
-    res.on('finish', () => {
-      const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
-      latencyTracker.record(durationMs);
-    });
+  // R44: Capture monotonic arrival timestamp before request-processing middleware.
+  // Latency is recorded ONLY after successful data-plane authentication and normal completion.
+  app.use((req: Request, _res: Response, next: NextFunction): void => {
+    (req as any)._reqStartHr = process.hrtime.bigint();
     next();
   });
 
@@ -249,6 +247,17 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   app.use(
     '/',
     resolveProjectMiddleware,
+    // Phase 7A (A09/R44): Record total request latency (including prior middleware, API-key resolution,
+    // ingress, and upstream work) ONLY for completed authenticated data-plane requests.
+    (req: Request, res: Response, next: NextFunction) => {
+      const startHr: bigint | undefined = (req as any)._reqStartHr;
+      res.on('finish', () => {
+        if (!res.writableFinished || startHr === undefined) return;
+        const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
+        latencyTracker.record(durationMs);
+      });
+      next();
+    },
     // R30: Enforce downstream private, no-store on ALL authenticated data-plane responses (including local errors).
     (_req: Request, res: Response, next: NextFunction) => {
       res.setHeader('Cache-Control', 'private, no-store');

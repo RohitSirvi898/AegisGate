@@ -18,12 +18,97 @@ import {
   MAX_REPLAY_GENERATIONS,
   validateCanonicalEventV2
 } from '../utils/eventContract.js';
-import { latencyTracker } from '../utils/latencyTracker.js';
-import { sanitizePathForTelemetry, sanitizePayload, scrubString } from '../utils/piiScrubber.js';
+import {
+  containsSensitiveCredential,
+  sanitizeClientIpForTelemetry,
+  sanitizePathForTelemetry,
+  sanitizePayload,
+  scrubString
+} from '../utils/piiScrubber.js';
 
 const analyticsRouter = Router();
 
 const DLQ_CLAIM_LEASE_MS = 30_000;
+
+const ALLOWED_HTTP_METHODS = new Set([
+  'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT'
+]);
+const ALLOWED_SEVERITIES = new Set(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']);
+const CANONICAL_TRIPWIRE_RULES = [
+  'XSS Script Tag',
+  'SQL Injection Boolean Bypass',
+  'SQL Injection OR 1=1',
+  'SQL Injection UNION SELECT',
+  'SQL Block Comment'
+];
+const CANONICAL_TRIPWIRE_RULE_SET = new Set(CANONICAL_TRIPWIRE_RULES);
+
+function toSafeIsoTimestamp(raw: unknown): string | undefined {
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? undefined : raw.toISOString();
+  }
+  if (typeof raw === 'string' && raw.length > 0 && raw.length <= 64) {
+    const ms = Date.parse(raw);
+    if (!Number.isNaN(ms)) return new Date(ms).toISOString();
+  }
+  return undefined;
+}
+
+function toSafeThreatMetadataString(raw: unknown, maxLen = 256): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (containsSensitiveCredential(trimmed)) return '[REDACTED]';
+  return scrubString(trimmed).slice(0, maxLen);
+}
+
+function toSafeThreatDto(doc: any) {
+  let safeBody = '';
+  if (typeof doc.rawBody === 'string' && doc.rawBody.length > 0) {
+    try {
+      const cleaned = sanitizePayload(doc.rawBody);
+      safeBody = typeof cleaned === 'string' ? scrubString(cleaned) : scrubString(JSON.stringify(cleaned));
+    } catch {
+      safeBody = '';
+    }
+  }
+
+  const rawMethod = typeof doc.method === 'string' ? doc.method.trim().toUpperCase() : '';
+  const safeMethod = ALLOWED_HTTP_METHODS.has(rawMethod) ? rawMethod : 'UNKNOWN';
+
+  const rawSeverity = typeof doc.severity === 'string' ? doc.severity.trim().toUpperCase() : '';
+  const safeSeverity = ALLOWED_SEVERITIES.has(rawSeverity) ? rawSeverity : 'UNKNOWN';
+
+  const safeTimestamp = toSafeIsoTimestamp(doc.timestamp);
+  const safeCreatedAt = toSafeIsoTimestamp(doc.createdAt);
+
+  // R45: Only canonical v2 events carrying an exact known tripwire rule are verified tripwire events.
+  const hasVerifiedClassification = Boolean(
+    doc.schemaVersion === EVENT_SCHEMA_VERSION &&
+    typeof doc.attackVector === 'string' &&
+    CANONICAL_TRIPWIRE_RULE_SET.has(doc.attackVector)
+  );
+
+  const safeCategory = doc.category !== undefined ? toSafeThreatMetadataString(doc.category, 64) : undefined;
+  const safeVector = toSafeThreatMetadataString(doc.attackVector, 128) || 'unknown';
+  const safeSummary = toSafeThreatMetadataString(doc.summary, 512);
+
+  return {
+    _id: String(doc._id),
+    projectId: doc.projectId ? String(doc.projectId) : null,
+    clientIp: sanitizeClientIpForTelemetry(doc.clientIp),
+    endpoint: typeof doc.endpoint === 'string' ? sanitizePathForTelemetry(doc.endpoint) : '',
+    method: safeMethod,
+    ...(safeTimestamp !== undefined ? { timestamp: safeTimestamp } : { timestamp: safeCreatedAt || '' }),
+    rawBody: safeBody,
+    ...(safeCategory ? { category: safeCategory } : {}),
+    attackVector: safeVector,
+    severity: safeSeverity,
+    summary: safeSummary,
+    classificationVerified: hasVerifiedClassification,
+    ...(safeCreatedAt !== undefined ? { createdAt: safeCreatedAt } : {})
+  };
+}
 
 analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -39,7 +124,7 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
     const project = await ProjectModel.findOne({
       _id: projectId,
       developerId: new mongoose.Types.ObjectId(String(req.user!.userId))
-    });
+    }).select('_id').lean();
 
     if (!project) {
       return res.status(403).json({
@@ -48,45 +133,83 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
       });
     }
 
-    const logs = await ThreatLogModel.find({ projectId })
-      .sort({ createdAt: -1 })
-      .limit(50);
+    const scopedProjectId = String(project._id);
 
-    const totalBlocks = await ThreatLogModel.countDocuments({ projectId });
-    const criticalCount = await ThreatLogModel.countDocuments({
-      projectId,
-      severity: { $in: ['CRITICAL', 'HIGH', 'critical', 'high'] }
-    });
-    const highCount = await ThreatLogModel.countDocuments({
-      projectId,
-      severity: { $in: ['HIGH', 'high'] }
-    });
-    const tripwireBlocks = await ThreatLogModel.countDocuments({
-      projectId,
-      $or: [
-        { attackVector: /sql|xss|traversal|tripwire/i },
-        { summary: /sql|xss|traversal|tripwire/i },
-        { category: /injection|xss|traversal/i },
-        { rule: /sql|xss|traversal|tripwire/i },
-        { action: 'block' }
-      ]
-    });
+    // Phase 7A: Single bounded aggregation for independent severity counts (no global latency exposed).
+    const [logs, facetRows] = await Promise.all([
+      ThreatLogModel.find({ projectId: scopedProjectId })
+        .select({
+          _id: 1,
+          schemaVersion: 1,
+          projectId: 1,
+          clientIp: 1,
+          endpoint: 1,
+          method: 1,
+          timestamp: 1,
+          rawBody: 1,
+          category: 1,
+          attackVector: 1,
+          severity: 1,
+          summary: 1,
+          createdAt: 1
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(50)
+        .lean(),
+      ThreatLogModel.aggregate([
+        { $match: { projectId: scopedProjectId } },
+        {
+          $group: {
+            _id: null,
+            totalBlocks: { $sum: 1 },
+            criticalCount: {
+              $sum: {
+                $cond: [{ $in: ['$severity', ['CRITICAL', 'critical']] }, 1, 0]
+              }
+            },
+            highCount: {
+              $sum: {
+                $cond: [{ $in: ['$severity', ['HIGH', 'high']] }, 1, 0]
+              }
+            },
+            tripwireBlocks: {
+              $sum: {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: ['$schemaVersion', EVENT_SCHEMA_VERSION] },
+                      {
+                        $in: [
+                          { $cond: [{ $eq: [{ $type: '$attackVector' }, 'string'] }, '$attackVector', ''] },
+                          CANONICAL_TRIPWIRE_RULES
+                        ]
+                      }
+                    ]
+                  },
+                  1,
+                  0
+                ]
+              }
+            }
+          }
+        }
+      ])
+    ]);
 
-    const overhead = latencyTracker.getQuantiles();
+    const agg = facetRows[0] || {
+      totalBlocks: 0,
+      criticalCount: 0,
+      highCount: 0,
+      tripwireBlocks: 0
+    };
 
     return res.status(200).json({
-      totalBlocks,
-      criticalCount,
-      highCount,
-      tripwireCount: tripwireBlocks,
-      tripwireBlocks,
-      overhead: {
-        p50: overhead.p50,
-        p95: overhead.p95,
-        p99: overhead.p99,
-        sampleCount: overhead.sampleCount
-      },
-      logs
+      totalBlocks: agg.totalBlocks,
+      criticalCount: agg.criticalCount,
+      highCount: agg.highCount,
+      tripwireCount: agg.tripwireBlocks,
+      tripwireBlocks: agg.tripwireBlocks,
+      logs: logs.map(toSafeThreatDto)
     });
   } catch (error: any) {
     console.error('❌ Failed to fetch telemetry statistics:', error?.name || 'Error');

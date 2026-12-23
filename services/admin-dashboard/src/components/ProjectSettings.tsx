@@ -18,8 +18,6 @@ interface ProjectSettingsProps {
 }
 
 export default function ProjectSettings({ activeProject, token, onProjectUpdated, onUnauthorized }: ProjectSettingsProps) {
-  const [dryRun, setDryRun] = useState<boolean>(() => activeProject ? (activeProject.dryRun ?? false) : false);
-  const [signatureFilter, setSignatureFilter] = useState<boolean>(() => activeProject ? (activeProject.enableLLMAudit ?? true) : true);
   const [upstreamUrl, setUpstreamUrl] = useState<string>(() =>
     token ? (activeProject?.targetUrl || '') : (activeProject?.targetUrl || 'https://api.smartbill.live')
   );
@@ -51,22 +49,16 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
     setUnmaskDiscord(false);
     if (token) {
       if (activeProject) {
-        setDryRun(activeProject.dryRun ?? false);
-        setSignatureFilter(activeProject.enableLLMAudit ?? true);
         setUpstreamUrl(activeProject.targetUrl || '');
         setSlackWebhookUrl(activeProject.slackWebhookUrl || '');
         setDiscordWebhookUrl(activeProject.discordWebhookUrl || '');
       } else {
-        setDryRun(false);
-        setSignatureFilter(true);
         setUpstreamUrl('');
         setSlackWebhookUrl('');
         setDiscordWebhookUrl('');
       }
     } else {
       // Unauthenticated demo / preview mode
-      setDryRun(activeProject?.dryRun ?? false);
-      setSignatureFilter(activeProject?.enableLLMAudit ?? true);
       setUpstreamUrl(activeProject?.targetUrl || 'https://api.smartbill.live');
       setSlackWebhookUrl(activeProject?.slackWebhookUrl || 'https://hooks.slack.com/services/T000/B000/••••••••••');
       setDiscordWebhookUrl(activeProject?.discordWebhookUrl || 'https://discord.com/api/webhooks/123456789/••••••••••');
@@ -158,8 +150,6 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
       const updated = await updateProjectSettings(
         activeProject._id,
         {
-          dryRun,
-          enableLLMAudit: signatureFilter,
           targetUrl: upstreamUrl.trim(),
           slackWebhookUrl: slackWebhookUrl.trim(),
           discordWebhookUrl: discordWebhookUrl.trim()
@@ -324,36 +314,36 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
         )}
       </div>
 
-      {/* Security Controls */}
+      {/* Effective Security Enforcement (Phase 7A: replaces ineffective legacy toggles) */}
       <div className="card">
-        <div className="ct">Security controls</div>
+        <div className="ct">Effective security enforcement</div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '24px', alignItems: 'center', padding: '12px 0' }}>
           <div>
-            <div style={{ fontWeight: 500 }}>Observation mode (dry run)</div>
-            <div className="cap">Detected threats are logged and tagged, but requests are not blocked.</div>
+            <div style={{ fontWeight: 500 }}>Signature tripwire</div>
+            <div className="cap">
+              Checks requests for coarse SQL injection and XSS patterns. Not a full WAF.
+            </div>
           </div>
-          <div
-            className={`tg ${dryRun ? 'on' : ''}`}
-            onClick={() => setDryRun(!dryRun)}
-            role="switch"
-            aria-checked={dryRun}
-          />
+          <span className="p" style={{ ['--c' as any]: 'var(--ok)' }}>
+            <i></i>Always enforcing
+          </span>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '24px', alignItems: 'center', padding: '12px 0' }}>
           <div>
-            <div style={{ fontWeight: 500 }}>Signature filter</div>
-            <div className="cap">
-              Checks requests for SQL injection, cross-site scripting (XSS) and path traversal patterns. A coarse filter, not a full WAF.
-            </div>
+            <div style={{ fontWeight: 500 }}>Observation mode (dry run)</div>
+            <div className="cap">Not supported. Legacy stored flag is kept for compatibility and ignored by the gateway.</div>
           </div>
-          <div
-            className={`tg ${signatureFilter ? 'on' : ''}`}
-            onClick={() => setSignatureFilter(!signatureFilter)}
-            role="switch"
-            aria-checked={signatureFilter}
-          />
+          <span className="cap">Disabled</span>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '24px', alignItems: 'center', padding: '12px 0' }}>
+          <div>
+            <div style={{ fontWeight: 500 }}>LLM audit</div>
+            <div className="cap">Not enabled. Legacy stored flag is kept for compatibility and ignored by the gateway.</div>
+          </div>
+          <span className="cap">Off</span>
         </div>
       </div>
 

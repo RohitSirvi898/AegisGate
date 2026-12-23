@@ -28,7 +28,7 @@ export class LatencyTracker {
    * O(1) constant time write operation.
    */
   public record(durationMs: number): void {
-    if (isNaN(durationMs) || durationMs < 0) return;
+    if (!Number.isFinite(durationMs) || durationMs < 0) return;
     this.buffer[this.pointer] = durationMs;
     this.pointer = (this.pointer + 1) % this.capacity;
     if (this.size < this.capacity) {

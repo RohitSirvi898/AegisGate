@@ -203,11 +203,39 @@ export async function getJailedIpsStrict(): Promise<JailedIpsPage> {
     }
   } while (cursor !== '0');
 
+  const keys = Array.from(seen);
   const items: Array<{ ip: string; ttl: number }> = [];
-  for (const key of seen) {
-    const ip = key.replace(/^jail:/, '');
-    const ttl = await redisClient.ttl(key);
-    items.push({ ip, ttl: ttl > 0 ? ttl : 0 });
+  const PIPELINE_BATCH_SIZE = 100;
+
+  // R47: Bounded Redis pipeline batches only (no sequential fallback).
+  // Reject null, incomplete, invalid, or failed pipeline responses; exclude only missing (-2) or expired (0) keys.
+  // Active persistent keys (-1) are retained with ttl: -1.
+  for (let i = 0; i < keys.length; i += PIPELINE_BATCH_SIZE) {
+    const chunk = keys.slice(i, i + PIPELINE_BATCH_SIZE);
+    const pipe = redisClient.pipeline();
+    for (const key of chunk) {
+      pipe.ttl(key);
+    }
+    const results = await pipe.exec();
+    if (!Array.isArray(results) || results.length !== chunk.length) {
+      throw new Error('Incomplete or invalid Redis pipeline response while listing jailed IPs.');
+    }
+    for (let j = 0; j < chunk.length; j += 1) {
+      const entry = results[j];
+      if (!Array.isArray(entry) || entry.length !== 2) {
+        throw new Error('Malformed Redis pipeline entry while listing jailed IPs.');
+      }
+      const [err, rawTtl] = entry;
+      if (err) throw err;
+      if (typeof rawTtl !== 'number' || !Number.isSafeInteger(rawTtl) || rawTtl < -2) {
+        throw new Error('Invalid or out-of-range integer TTL value returned by Redis pipeline.');
+      }
+      if (rawTtl === -2) {
+        continue; // missing key (deleted or expired before TTL lookup)
+      }
+      // Preserve persistent (-1), near-zero (0), and positive (>0) remaining TTL values.
+      items.push({ ip: chunk[j]!.replace(/^jail:/, ''), ttl: rawTtl });
+    }
   }
 
   return { items, truncated };

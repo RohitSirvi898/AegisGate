@@ -7,6 +7,7 @@ import { signControlPlaneToken } from '../utils/jwt.js';
 const authRouter = Router();
 
 const MAX_EMAIL_LENGTH = 254;
+const EMAIL_FORMAT_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MIN_REGISTER_PASSWORD_CHARS = 12;
 const MAX_PASSWORD_UTF8_BYTES = 72;
 
@@ -24,7 +25,7 @@ authRouter.post('/register', async (req: Request, res: Response) => {
     }
 
     const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail || trimmedEmail.length > MAX_EMAIL_LENGTH || !trimmedEmail.includes('@')) {
+    if (!trimmedEmail || trimmedEmail.length > MAX_EMAIL_LENGTH || !EMAIL_FORMAT_REGEX.test(trimmedEmail)) {
       return res.status(400).json({
         error: 'Bad Request',
         message: `Email must be a valid address up to ${MAX_EMAIL_LENGTH} characters.`
@@ -96,7 +97,7 @@ authRouter.post('/register', async (req: Request, res: Response) => {
         message: 'A user with this email address already exists.'
       });
     }
-    console.error('❌ Registration Failure:', err?.message || err);
+    console.error('❌ Registration Failure:', err?.name || 'Error');
     return res.status(503).json({
       error: 'auth_backend_unavailable',
       message: 'Failed to register new user.'
@@ -172,7 +173,7 @@ authRouter.post('/login', async (req: Request, res: Response) => {
         }
       });
   } catch (err: any) {
-    console.error('❌ Login Failure:', err?.message || err);
+    console.error('❌ Login Failure:', err?.name || 'Error');
     return res.status(503).json({
       error: 'auth_backend_unavailable',
       message: 'Failed to authenticate user.'

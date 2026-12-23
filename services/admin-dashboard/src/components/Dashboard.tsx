@@ -213,28 +213,31 @@ const MOCK_THREATS: PrototypeEvent[] = [
 ];
 
 const mapThreatRecordToPrototypeEvent = (t: ThreatRecord, idx: number): PrototypeEvent => {
-  const timePart = t.timestamp ? t.timestamp.split('T')[1]?.slice(0, 8) || '13:00:00' : '13:00:00';
+  const hasIsoTime = typeof t.timestamp === 'string' && t.timestamp.includes('T');
+  const timePart = hasIsoTime ? (t.timestamp.split('T')[1]?.slice(0, 8) || 'Not recorded') : 'Not recorded';
   const sevRaw = (t.severity || '').toLowerCase();
   const sev =
     sevRaw === 'critical' ? 'Critical' :
       sevRaw === 'high' ? 'High' :
         sevRaw === 'medium' ? 'Medium' :
-          sevRaw === 'low' ? 'Low' : 'High';
+          sevRaw === 'low' ? 'Low' : 'Unknown';
+  const verifiedLabel = t.classificationVerified === false ? 'Unverified' : undefined;
+  const vectorLabel = t.attackVector && t.attackVector.trim() ? t.attackVector : 'Unknown';
   return {
-    severity: sev,
-    code: t._id ? 'EV-' + t._id.slice(-5) : `EV-1049${idx}`,
-    rule: t.attackVector ? t.attackVector.toLowerCase().replace(/\s+/g, '.') : 'sqli.tautology',
-    method: t.method || 'POST',
-    path: t.endpoint || '/api/v1/auth/login',
+    severity: sev as PrototypeEvent['severity'],
+    code: t._id ? 'EV-' + t._id.slice(-5) : `EV-${idx}`,
+    rule: verifiedLabel || (t.attackVector ? t.attackVector.toLowerCase().replace(/\s+/g, '.') : 'Unknown'),
+    method: t.method && t.method.trim() ? t.method : 'Unknown',
+    path: t.endpoint && t.endpoint.trim() ? t.endpoint : 'Not recorded',
     time: timePart,
-    timestamp: t.timestamp || new Date().toISOString(),
-    payload: t.rawBody || '{\n  "threat": "detected"\n}',
-    userAgent: 'curl/8.4.0',
-    contentType: 'application/json',
-    ip: t.clientIp || '192.168.1.1',
-    attackType: t.attackVector || 'Security violation',
-    action: 'block',
-    blockedReason: t.summary || t.attackVector || 'Tripwire rule violation'
+    timestamp: t.timestamp || '',
+    payload: t.rawBody && t.rawBody.trim() ? t.rawBody : 'Not recorded',
+    userAgent: 'Not recorded',
+    contentType: 'Not recorded',
+    ip: t.clientIp && t.clientIp.trim() ? t.clientIp : 'Unknown',
+    attackType: verifiedLabel || vectorLabel,
+    action: 'Not recorded',
+    blockedReason: t.summary && t.summary.trim() ? t.summary : (verifiedLabel || vectorLabel)
   };
 };
 
@@ -263,6 +266,7 @@ export default function Dashboard() {
   const {
     threats,
     stats,
+    metricsError,
     circuitBreakers,
     jailedIps,
     jailedIpsTruncated,
@@ -473,31 +477,19 @@ export default function Dashboard() {
       ? filteredThreats[selectedThreatIndex]
       : null;
 
-  const telemetryEvents = displayThreats;
+  // In authenticated mode, use authoritative backend cumulative aggregates EXCLUSIVELY
+  // (never substitute latest-50 counts, never add HIGH to CRITICAL, preserve legitimate zeros).
+  const criticalThreatCount = token
+    ? (stats?.criticalCount ?? 0)
+    : MOCK_METRICS.criticalCount;
 
-  // 1. Critical & High Threats:
-  const criticalThreatCount = threats.filter((t) => {
-    const sev = (t.severity || '').toLowerCase();
-    return sev === 'critical';
-  }).length || (stats?.criticalCount ? stats.criticalCount + (stats?.highCount || 0) : (token ? 0 : MOCK_METRICS.criticalCount));
+  const tripwireBlockCount = token
+    ? (stats?.tripwireCount ?? 0)
+    : MOCK_METRICS.tripwireCount;
 
-  // 2. Tripwire Signature Blocks:
-  const tripwireBlockCount = threats.filter((t) => {
-    const vector = (t.attackVector || t.attackType || t.summary || t.rule || '').toLowerCase();
-    const action = (t.action || '').toLowerCase();
-    return (
-      vector.includes('sql') ||
-      vector.includes('xss') ||
-      vector.includes('traversal') ||
-      vector.includes('tripwire') ||
-      action.includes('block')
-    );
-  }).length || (stats?.tripwireCount || (token ? 0 : MOCK_METRICS.tripwireCount));
-
-  // Stats KPIs calculation
   const totalBlockedCount = token
-    ? (threats.length || stats?.totalBlocks || telemetryEvents.length || 0)
-    : (threats.length || stats?.totalBlocks || telemetryEvents.length || MOCK_METRICS.totalBlocks);
+    ? (stats?.totalBlocks ?? 0)
+    : MOCK_METRICS.totalBlocks;
 
   const navTabs = [
     { id: 0, label: 'Analytics console' },
@@ -694,20 +686,28 @@ export default function Dashboard() {
             {/* KPI 4 */}
             <div className="card" style={{ display: 'grid', gridTemplateRows: '20px 40px 20px', gap: '8px', alignItems: 'center' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', color: 'var(--t2)', fontWeight: 500, fontSize: '13px' }}>
-                Gateway overhead
+                {isOperator ? 'Total request latency (incl. upstream)' : 'Enforcement mode'}
                 <span style={{ color: 'var(--t3)', display: 'inline-flex' }}>
                   <CheckIcon size={16} />
                 </span>
               </div>
               <div className="kvv">
-                {stats?.overhead && stats.overhead.sampleCount > 0 ? (
+                {!isOperator ? (
+                  <span style={{ fontSize: '20px' }}>Enforcing</span>
+                ) : metricsError ? (
+                  <span style={{ color: 'var(--crit)', fontSize: '20px' }}>Metrics unavailable</span>
+                ) : stats?.overhead && stats.overhead.sampleCount > 0 && stats.overhead.p95 !== null ? (
                   <>p95 {stats.overhead.p95.toFixed(1)} ms</>
                 ) : (
                   <span style={{ color: 'var(--t3)', fontSize: '20px' }}>Awaiting traffic</span>
                 )}
               </div>
               <div className="cap" style={{ whiteSpace: 'nowrap' }}>
-                {stats?.overhead && stats.overhead.sampleCount > 0 ? (
+                {!isOperator ? (
+                  <>Operator-only global latency metrics hidden</>
+                ) : metricsError ? (
+                  <>Unable to retrieve operator latency metrics</>
+                ) : stats?.overhead && stats.overhead.sampleCount > 0 && stats.overhead.p50 !== null && stats.overhead.p99 !== null ? (
                   <>
                     p50 {stats.overhead.p50.toFixed(1)} ms · p99 {stats.overhead.p99.toFixed(1)} ms · {stats.overhead.sampleCount} samples
                   </>

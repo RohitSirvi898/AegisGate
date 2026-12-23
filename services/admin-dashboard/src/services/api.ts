@@ -39,6 +39,13 @@ export interface PublicCacheRoute {
   allowedQueryParams: string[];
 }
 
+export interface EffectiveSecurityStatus {
+  mode: 'enforcing_coarse_tripwire';
+  signatureTripwireEnabled: boolean;
+  dryRunSupported: boolean;
+  llmAuditEnabled: boolean;
+}
+
 export interface Project {
   _id: string;
   projectName: string;
@@ -51,8 +58,11 @@ export interface Project {
   apiKeyRotatedAt?: string | null;
   apiKeyRevokedAt?: string | null;
   targetUrl?: string;
+  /** @deprecated Ignored by gateway enforcement. */
   dryRun: boolean;
+  /** @deprecated Ignored by gateway enforcement. */
   enableLLMAudit: boolean;
+  effectiveSecurity?: EffectiveSecurityStatus;
   slackWebhookUrl: string;
   discordWebhookUrl: string;
   createdAt?: string;
@@ -99,10 +109,16 @@ export interface CircuitBreakerRecord {
 }
 
 export interface LatencyOverhead {
-  p50: number;
-  p95: number;
-  p99: number;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
   sampleCount: number;
+  scope?: string;
+}
+
+export interface OperatorMetricsResponse {
+  success: boolean;
+  latency: LatencyOverhead;
 }
 
 export interface TelemetryStats {
@@ -393,6 +409,21 @@ export const fetchCircuitBreakers = async (token?: string): Promise<CircuitBreak
   return Array.isArray(data.circuitBreakers) ? data.circuitBreakers : [];
 };
 
+export const fetchAdminMetrics = async (token?: string): Promise<OperatorMetricsResponse> => {
+  const headers: Record<string, string> = {
+    ...getAuthHeader(),
+    ...(token ? { Authorization: `Bearer ${token}` } : {})
+  };
+  const response = await fetch(`${baseURL}/api/v1/admin/metrics`, {
+    headers,
+    signal: AbortSignal.timeout(3000)
+  });
+  if (!response.ok) {
+    throw new ApiError(`Failed to fetch admin metrics: ${response.status}`, response.status, parseRetryAfter(response));
+  }
+  return response.json();
+};
+
 export const fetchTelemetry = async (projectId: string, token?: string): Promise<TelemetryResponse> => {
   const headers: Record<string, string> = {
     'X-Project-Id': projectId,
@@ -475,6 +506,7 @@ export const api = {
   unbanClientIp,
   getCircuitBreakers,
   fetchCircuitBreakers,
+  fetchAdminMetrics,
   getTelemetry,
   fetchTelemetry,
   fetchDeadLetterLogs,

@@ -25,13 +25,23 @@ export interface IProject extends Document {
   createdAt: Date;
 }
 
+export interface EffectiveSecurityStatus {
+  mode: 'enforcing_coarse_tripwire';
+  signatureTripwireEnabled: true;
+  dryRunSupported: false;
+  llmAuditEnabled: false;
+}
+
 export interface PublicProjectDto {
   _id: string;
   projectName: string;
   targetUrl: string;
   publicCacheRoutes: PublicCacheRoute[];
+  /** @deprecated Compatibility field; ignored by gateway enforcement. */
   dryRun: boolean;
+  /** @deprecated Compatibility field; ignored by gateway enforcement. */
   enableLLMAudit: boolean;
+  effectiveSecurity: EffectiveSecurityStatus;
   slackWebhookUrl: string;
   discordWebhookUrl: string;
   apiKeyPrefix: string;
@@ -103,6 +113,12 @@ export function toPublicProjectDto(doc: any): PublicProjectDto {
     publicCacheRoutes: copyPublicCacheRoutes(doc.publicCacheRoutes),
     dryRun: typeof doc.dryRun === 'boolean' ? doc.dryRun : true,
     enableLLMAudit: typeof doc.enableLLMAudit === 'boolean' ? doc.enableLLMAudit : true,
+    effectiveSecurity: {
+      mode: 'enforcing_coarse_tripwire',
+      signatureTripwireEnabled: true,
+      dryRunSupported: false,
+      llmAuditEnabled: false
+    },
     slackWebhookUrl: String(doc.slackWebhookUrl || ''),
     discordWebhookUrl: String(doc.discordWebhookUrl || ''),
     apiKeyPrefix: String(doc.apiKeyPrefix || ''),

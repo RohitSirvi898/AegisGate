@@ -59,6 +59,17 @@ const fakeRedisKeys = new Map<string, { value: string; ttl: number }>();
   const prefix = pattern.replace(/\*$/, '');
   return ['0', [...fakeRedisKeys.keys()].filter((k) => k.startsWith(prefix))];
 };
+(redisClient as any).pipeline = () => {
+  const ops: string[] = [];
+  const pipe: any = {
+    ttl: (key: string) => {
+      ops.push(key);
+      return pipe;
+    },
+    exec: async () => ops.map((k) => [null, fakeRedisKeys.get(k)?.ttl ?? -2])
+  };
+  return pipe;
+};
 
 // In-memory fixture stores for MongoDB models
 interface FakeUser {
