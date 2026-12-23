@@ -6,6 +6,13 @@ import { signControlPlaneToken } from '../utils/jwt.js';
 
 const authRouter = Router();
 
+const MAX_EMAIL_LENGTH = 254;
+const MIN_REGISTER_PASSWORD_CHARS = 12;
+const MAX_PASSWORD_UTF8_BYTES = 72;
+
+// Precomputed valid bcrypt hash (cost 10) for uniform timing when an account does not exist.
+const DUMMY_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8l1M5K2Z2f1s9xP4wQ6rT8vN0yB2C6';
+
 authRouter.post('/register', async (req: Request, res: Response) => {
   try {
     const { email, password } = req.body ?? {};
@@ -17,10 +24,24 @@ authRouter.post('/register', async (req: Request, res: Response) => {
     }
 
     const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail || !password.length) {
+    if (!trimmedEmail || trimmedEmail.length > MAX_EMAIL_LENGTH || !trimmedEmail.includes('@')) {
       return res.status(400).json({
         error: 'Bad Request',
-        message: 'Email and password must not be empty.'
+        message: `Email must be a valid address up to ${MAX_EMAIL_LENGTH} characters.`
+      });
+    }
+
+    if (password.length < MIN_REGISTER_PASSWORD_CHARS) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: `Password must be at least ${MIN_REGISTER_PASSWORD_CHARS} characters long.`
+      });
+    }
+
+    if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_UTF8_BYTES) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: `Password must not exceed ${MAX_PASSWORD_UTF8_BYTES} UTF-8 bytes.`
       });
     }
 
@@ -94,9 +115,23 @@ authRouter.post('/login', async (req: Request, res: Response) => {
     }
 
     const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail || trimmedEmail.length > MAX_EMAIL_LENGTH) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: `Email must be a valid address up to ${MAX_EMAIL_LENGTH} characters.`
+      });
+    }
+
+    if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_UTF8_BYTES) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: `Password must not exceed ${MAX_PASSWORD_UTF8_BYTES} UTF-8 bytes.`
+      });
+    }
 
     const user = await UserModel.findOne({ email: trimmedEmail });
     if (!user || !user.password) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
       return res.status(401).json({
         error: 'Unauthorized',
         message: 'Invalid email or password.'

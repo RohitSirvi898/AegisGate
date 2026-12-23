@@ -2,28 +2,37 @@ import './config/env.js';
 
 import http, { ServerResponse } from 'node:http';
 import https from 'node:https';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware';
 import mongoose from 'mongoose';
+
+const require = createRequire(import.meta.url);
+const httpProxyLib = require('http-proxy') as {
+  createProxyServer: (options: Record<string, unknown>) => {
+    web: (req: http.IncomingMessage, res: http.ServerResponse, options?: Record<string, unknown>) => void;
+    on: (event: string, listener: (...args: any[]) => void) => void;
+  };
+};
 
 import { getJwtConfig } from './config/env.js';
 import { initQueue } from './config/queue.js';
-import { redisClient } from './config/redis.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
 import {
   createCircuitBreakerMiddleware,
   handleProxyError,
   UPSTREAM_TIMEOUT_MS
 } from './middleware/circuitBreaker.js';
+import { ingressBodyMiddleware, ingressFramingCheckMiddleware } from './middleware/ingressBody.js';
 import { ipJailMiddleware } from './middleware/ipJail.js';
-import { rateLimiter } from './middleware/rateLimiter.js';
+import { rateLimiter, tenantRateLimiter } from './middleware/rateLimiter.js';
+import { resolveProjectMiddleware } from './middleware/resolveProject.js';
 import { createResponseCacheMiddleware } from './middleware/responseCache.js';
 import { securityFilter } from './middleware/securityFilter.js';
-import { ProjectModel } from './models/project.js';
 import { adminRouter } from './routes/admin.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { authRouter } from './routes/auth.js';
@@ -31,11 +40,25 @@ import { projectsRouter } from './routes/projects.js';
 import { usersRouter } from './routes/users.js';
 import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './utils/errors.js';
 import { getClientIp, getClientIpFull } from './utils/ip.js';
-import { ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
 import { latencyTracker } from './utils/latencyTracker.js';
-import { CONTROL_PLANE_PREFIXES } from './utils/routes.js';
+import { isAmbiguousPath, isReservedNamespacePath, RESERVED_NAMESPACE_PREFIXES } from './utils/routes.js';
+import { ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
 
 const PORT = process.env.PORT || 8080;
+
+const DEFAULT_CORS_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+
+export function getAllowedCorsOrigins(): Set<string> {
+  const raw = process.env.CORS_ALLOWED_ORIGINS;
+  if (!raw || raw.trim() === '') {
+    return new Set(DEFAULT_CORS_ORIGINS);
+  }
+  const origins = raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter((o) => o.length > 0 && o !== '*');
+  return new Set(origins.length > 0 ? origins : DEFAULT_CORS_ORIGINS);
+}
 
 export interface CreateAppOptions {
   /**
@@ -68,7 +91,7 @@ const EXACT_STRIP_HEADERS = new Set<string>([
 ]);
 
 /**
- * R09: Sanitize outgoing request headers BEFORE invoking http-proxy-middleware
+ * R09: Sanitize outgoing request headers BEFORE invoking http-proxy
  * (do not rely on http-proxy's proxyReq event, which is not emitted for every request,
  * e.g., Expect: 100-continue or queued socket paths).
  */
@@ -85,8 +108,6 @@ function sanitizeOutboundProxyHeaders(req: Request, _res: Response, next: NextFu
 
   for (const key of Object.keys(req.headers)) {
     const lower = key.toLowerCase();
-    // Preserve transfer-encoding & connection only where Node HTTP framing requires it?
-    // Remove hop-by-hop headers (except transfer-encoding for streamed bodies) and nominated headers.
     if (lower !== 'transfer-encoding' && (HOP_BY_HOP_HEADERS.has(lower) || connectionNominated.has(lower))) {
       delete req.headers[key];
       continue;
@@ -111,6 +132,15 @@ function sanitizeOutboundProxyHeaders(req: Request, _res: Response, next: NextFu
   req.headers['x-request-id'] = requestId;
   req.headers['x-shielded-by'] = 'AegisGate-Core';
 
+  // R19: Reconstruct exact Content-Length framing before invoking proxy middleware.
+  const rawBuf: Buffer | undefined = (req as any).rawBodyBuffer;
+  if (rawBuf && rawBuf.length > 0) {
+    req.headers['content-length'] = String(rawBuf.length);
+    delete req.headers['transfer-encoding'];
+  } else if (rawBuf && rawBuf.length === 0) {
+    delete req.headers['transfer-encoding'];
+  }
+
   next();
 }
 
@@ -119,161 +149,101 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   const validateFn = appOptions?.testValidateTarget ?? validateTargetUrl;
   const httpAgent = appOptions?.testHttpAgent ?? ssrfHttpAgent;
   const httpsAgent = appOptions?.testHttpsAgent ?? ssrfHttpsAgent;
+  const allowedOrigins = getAllowedCorsOrigins();
 
-app.use((req: Request, res: Response, next: NextFunction): void => {
-  const startHr = process.hrtime.bigint();
-  res.on('finish', () => {
-    const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
-    latencyTracker.record(durationMs);
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    const startHr = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startHr) / 1_000_000;
+      latencyTracker.record(durationMs);
+    });
+    next();
   });
-  next();
-});
 
-app.use(cors({
-  exposedHeaders: ['Retry-After', 'X-Request-Id', 'X-Shielded-By']
-}));
+  // R21: Apply the dashboard's strict credentialed CORS allowlist ONLY to control-plane/reserved routes.
+  // Data-plane proxy traffic preserves upstream CORS policy.
+  const controlPlaneCors = cors({
+    origin: (origin, callback) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      callback(null, allowedOrigins.has(origin));
+    },
+    credentials: true,
+    exposedHeaders: ['Retry-After', 'X-Request-Id', 'X-Shielded-By']
+  });
 
-app.use(requestIdMiddleware);
-
-app.use((req: Request, res: Response, next: NextFunction): void => {
-  const rawLength = req.headers['content-length'];
-  if (rawLength) {
-    const length = parseInt(rawLength, 10);
-    if (!isNaN(length) && length > 100 * 1024) {
-      sendGatewayError(res, 413, 'payload_too_large', req);
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    if (isReservedNamespacePath(req.originalUrl || req.url || '')) {
+      controlPlaneCors(req, res, next);
       return;
     }
-  }
-  next();
-});
-
-app.use(express.json({
-  limit: '100kb',
-  verify: (req: any, _res, buf) => {
-    req.rawBody = buf.toString();
-  }
-}));
-
-app.use((err: any, req: Request, res: Response, next: NextFunction): void => {
-  if (err && (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413)) {
-    sendGatewayError(res, 413, 'payload_too_large', req);
-    return;
-  }
-  next(err);
-});
-
-app.use((req: Request, _res: Response, next: NextFunction): void => {
-  const fullIp = getClientIpFull(req);
-  (req as any).clientIpFull = fullIp;
-  (req as any).clientIp = getClientIp(req);
-  next();
-});
-
-app.use(ipJailMiddleware);
-app.use(rateLimiter);
-
-app.use('/api/v1/auth', authRouter);
-app.use('/api/v1/projects', projectsRouter);
-app.use('/api/v1/analytics', analyticsRouter);
-app.use('/api/v1/users', usersRouter);
-app.use('/api/v1/admin', adminRouter);
-
-// Reserve control-plane namespaces so unmatched routes never fall through to the tenant proxy
-app.use([...CONTROL_PLANE_PREFIXES], (req: Request, res: Response): void => {
-  const requestId = getOrSetRequestId(req, res);
-  res.status(404).json({
-    error: 'not_found',
-    requestId
+    next();
   });
-});
 
-// Legacy demo routes: strictly local stubs (never forward control-plane JWT, cookies,
-// API keys, or identity headers to any external target).
-// /api/v1/users permits authenticated operator & tenant.
-// /api/v1/payments permits operator role only (tenants are denied with 403).
-app.all(
-  '/api/v1/payments',
-  authenticateAndAuthorize(['operator']),
-  securityFilter,
-  (_req: Request, res: Response) => {
-    res.status(200).json({
-      status: 'success',
-      demo: true,
-      message: 'Legacy payments demo stub (external proxy disabled).',
-      data: []
-    });
-  }
-);
+  app.use(requestIdMiddleware);
 
-// Resolves tenant configuration by API key with Redis caching and SSRF validation
-const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  const apiKey = (req.headers['x-aegis-api-key'] || req.headers['x-api-key']) as string | undefined;
+  app.use((req: Request, _res: Response, next: NextFunction): void => {
+    const fullIp = getClientIpFull(req);
+    (req as any).clientIpFull = fullIp;
+    (req as any).clientIp = getClientIp(req);
+    next();
+  });
 
-  if (!apiKey || typeof apiKey !== 'string' || apiKey.trim() === '') {
-    sendGatewayError(res, 401, 'invalid_or_missing_credentials', req);
-    return;
-  }
-
-  const cleanApiKey = apiKey.trim();
-  let targetUrl: string | null = null;
-  let dryRun = true;
-  let enableLLMAudit = true;
-  let slackWebhookUrl = '';
-  let discordWebhookUrl = '';
-  let projectId: string | null = null;
-  let routes: any[] = [];
-
-  try {
-    const cached = await redisClient.get(`project:${cleanApiKey}`);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        targetUrl = parsed.targetUrl || parsed.target || null;
-        dryRun = typeof parsed.dryRun === 'boolean' ? parsed.dryRun : true;
-        enableLLMAudit = typeof parsed.enableLLMAudit === 'boolean' ? parsed.enableLLMAudit : true;
-        slackWebhookUrl = parsed.slackWebhookUrl || '';
-        discordWebhookUrl = parsed.discordWebhookUrl || '';
-        projectId = parsed.projectId || null;
-        routes = parsed.routes || [];
-      } catch {
-        targetUrl = cached;
-      }
+  // Reject ambiguous/encoded traversal paths before routing or proxying.
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    if (isAmbiguousPath(req.originalUrl || req.url || '')) {
+      sendGatewayError(res, 400, 'bad_request', req);
+      return;
     }
+    next();
+  });
 
-    if (!targetUrl) {
-      const project = await ProjectModel.findOne({ apiKey: cleanApiKey });
-      if (!project) {
-        sendGatewayError(res, 401, 'invalid_or_missing_credentials', req);
-        return;
-      }
+  // R19: Inexpensive framing and announced-size checks BEFORE Redis/DB dependency calls.
+  app.use(ingressFramingCheckMiddleware);
+  app.use(ipJailMiddleware);
+  app.use(rateLimiter);
+  app.use(ingressBodyMiddleware);
 
-      targetUrl = project.targetUrl || null;
-      dryRun = project.dryRun ?? true;
-      enableLLMAudit = project.enableLLMAudit ?? true;
-      slackWebhookUrl = project.slackWebhookUrl || '';
-      discordWebhookUrl = project.discordWebhookUrl || '';
-      projectId = project._id.toString();
+  app.use('/api/v1/auth', authRouter);
+  app.use('/api/v1/projects', projectsRouter);
+  app.use('/api/v1/analytics', analyticsRouter);
+  app.use('/api/v1/users', usersRouter);
+  app.use('/api/v1/admin', adminRouter);
 
-      if (!targetUrl) {
-        sendGatewayError(res, 503, 'upstream_unavailable', req);
-        return;
-      }
-
-      const cachePayload = JSON.stringify({
-        targetUrl,
-        dryRun,
-        enableLLMAudit,
-        slackWebhookUrl,
-        discordWebhookUrl,
-        projectId,
-        projectName: project.projectName
+  // Legacy demo routes: strictly local stubs (never forward control-plane JWT, cookies,
+  // API keys, or identity headers to any external target).
+  // /api/v1/users permits authenticated operator & tenant.
+  // /api/v1/payments permits operator role only (tenants are denied with 403).
+  app.all(
+    '/api/v1/payments',
+    authenticateAndAuthorize(['operator']),
+    securityFilter,
+    (_req: Request, res: Response) => {
+      res.status(200).json({
+        status: 'success',
+        demo: true,
+        message: 'Legacy payments demo stub (external proxy disabled).',
+        data: []
       });
+    }
+  );
 
-      try {
-        await redisClient.setex(`project:${cleanApiKey}`, 300, cachePayload);
-      } catch (redisErr: any) {
-        console.error('[Redis Cache Set Error] Failed to cache project mapping:', redisErr.message);
-      }
+  // Reserve control-plane and demo namespaces so unmatched routes never fall through to the tenant proxy
+  app.use([...RESERVED_NAMESPACE_PREFIXES], (req: Request, res: Response): void => {
+    const requestId = getOrSetRequestId(req, res);
+    res.status(404).json({
+      error: 'not_found',
+      requestId
+    });
+  });
+
+  const validateResolvedTarget = (req: Request, res: Response, next: NextFunction): void => {
+    const targetUrl = String((req as any).targetUrl || '');
+    if (!targetUrl) {
+      sendGatewayError(res, 503, 'upstream_unavailable', req);
+      return;
     }
 
     const ssrfCheck = validateFn(targetUrl);
@@ -283,82 +253,70 @@ const dynamicTargetResolver = async (req: Request, res: Response, next: NextFunc
       return;
     }
 
-    const currentPath = req.path;
-    const matchingRoute = routes.find((r: any) => {
-      if (!r.pathPattern) return false;
-      return currentPath === r.pathPattern || currentPath.startsWith(r.pathPattern.replace(/\*$/, ''));
+    (req as any).targetUrl = ssrfCheck.canonicalUrl || targetUrl;
+    next();
+  };
+
+  // R24: Request-specific buffered stream replay via http-proxy `buffer` option.
+  // Never mutates shared proxy config and does not depend on the `proxyReq` event.
+  const createProtocolProxy = (agent: http.Agent | https.Agent, isHttps: boolean) => {
+    const proxy = httpProxyLib.createProxyServer({
+      agent,
+      changeOrigin: true,
+      secure: isHttps ? true : undefined,
+      xfwd: false,
+      followRedirects: false,
+      timeout: UPSTREAM_TIMEOUT_MS,
+      proxyTimeout: UPSTREAM_TIMEOUT_MS
     });
 
-    (req as any).targetUrl = ssrfCheck.canonicalUrl || targetUrl;
-    (req as any).projectId = projectId;
-    (req as any).dryRun = dryRun;
-    (req as any).enableLLMAudit = enableLLMAudit;
-    (req as any).slackWebhookUrl = slackWebhookUrl;
-    (req as any).discordWebhookUrl = discordWebhookUrl;
-    if (matchingRoute) {
-      (req as any).routeConfig = matchingRoute;
-      (req as any).routeCache = matchingRoute.cache;
-      (req as any).routeId = matchingRoute.id || matchingRoute.pathPattern;
-    }
+    proxy.on('error', (err: Error, req: Request, res: ServerResponse) => {
+      handleProxyError(err, req, res);
+    });
 
-    next();
-  } catch (error: any) {
-    console.error('[Dynamic Target Resolution Error]:', error?.message || error);
-    sendGatewayError(res, 503, 'upstream_unavailable', req);
-    return;
-  }
-};
-
-const createProtocolProxy = (agent: http.Agent | https.Agent, isHttps: boolean) =>
-  createProxyMiddleware({
-    router: async (req) => {
-      return (req as any).targetUrl;
-    },
-    agent,
-    changeOrigin: true,
-    secure: isHttps ? true : undefined,
-    xfwd: false,
-    followRedirects: false,
-    timeout: UPSTREAM_TIMEOUT_MS,
-    proxyTimeout: UPSTREAM_TIMEOUT_MS,
-    on: {
-      proxyReq: (proxyReq, req, _res) => {
-        fixRequestBody(proxyReq, req);
-      },
-      error: (err, req, res) => {
-        handleProxyError(err, req as Request, res as ServerResponse);
+    return (req: Request, res: Response, _next: NextFunction): void => {
+      const targetUrl = String((req as any).targetUrl || '');
+      const rawBuf: Buffer | undefined = (req as any).rawBodyBuffer;
+      const webOptions: Record<string, unknown> = { target: targetUrl };
+      if (rawBuf && rawBuf.length > 0) {
+        webOptions.buffer = Readable.from([rawBuf]);
+      } else if (rawBuf && rawBuf.length === 0) {
+        webOptions.buffer = Readable.from([]);
       }
+      proxy.web(req, res, webOptions);
+    };
+  };
+
+  const httpProxy = createProtocolProxy(httpAgent, false);
+  const httpsProxy = createProtocolProxy(httpsAgent, true);
+
+  app.use(
+    '/',
+    resolveProjectMiddleware,
+    tenantRateLimiter,
+    validateResolvedTarget,
+    securityFilter,
+    createResponseCacheMiddleware(),
+    createCircuitBreakerMiddleware(),
+    sanitizeOutboundProxyHeaders,
+    (req: Request, res: Response, next: NextFunction) => {
+      const targetUrl = String((req as any).targetUrl || '');
+      if (targetUrl.startsWith('https://')) {
+        return httpsProxy(req, res, next);
+      }
+      return httpProxy(req, res, next);
     }
+  );
+
+  app.use((req: Request, res: Response): void => {
+    const requestId = getOrSetRequestId(req, res);
+    res.status(404).json({
+      error: 'not_found',
+      requestId
+    });
   });
 
-const httpProxy = createProtocolProxy(httpAgent, false);
-const httpsProxy = createProtocolProxy(httpsAgent, true);
-
-app.use(
-  '/',
-  dynamicTargetResolver,
-  securityFilter,
-  createResponseCacheMiddleware(),
-  createCircuitBreakerMiddleware(),
-  sanitizeOutboundProxyHeaders,
-  (req: Request, res: Response, next: NextFunction) => {
-    const targetUrl = String((req as any).targetUrl || '');
-    if (targetUrl.startsWith('https://')) {
-      return httpsProxy(req, res, next);
-    }
-    return httpProxy(req, res, next);
-  }
-);
-
-app.use((req: Request, res: Response): void => {
-  const requestId = getOrSetRequestId(req, res);
-  res.status(404).json({
-    error: 'not_found',
-    requestId
-  });
-});
-
-return app;
+  return app;
 }
 
 export async function startServer(): Promise<http.Server> {
@@ -376,10 +334,16 @@ export async function startServer(): Promise<http.Server> {
     const MONGO_URI = process.env.MONGO_URI || '';
     if (MONGO_URI) {
       try {
-        await mongoose.connect(MONGO_URI);
+        await mongoose.connect(MONGO_URI, {
+          serverSelectionTimeoutMS: 5000,
+          connectTimeoutMS: 5000,
+          socketTimeoutMS: 10000,
+          waitQueueTimeoutMS: 5000,
+          maxPoolSize: 20
+        });
         console.log('💾 Connected to MongoDB dedicated AegisGate database.');
       } catch (err: any) {
-        console.error('❌ Failed to connect to MongoDB in Gateway Core:', err.message);
+        console.error('❌ Failed to connect to MongoDB in Gateway Core:', err?.name || 'Error');
       }
     }
 

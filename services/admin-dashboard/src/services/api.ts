@@ -31,16 +31,29 @@ export const getAuthHeader = (): Record<string, string> => {
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
+export type ApiKeyStatus = 'active' | 'revoked' | 'disabled';
+
 export interface Project {
   _id: string;
   projectName: string;
-  apiKey: string;
+  apiKeyPrefix?: string;
+  apiKeyLast4?: string;
+  apiKeyStatus?: ApiKeyStatus;
+  apiKeyVersion?: number;
+  apiKeyCreatedAt?: string;
+  apiKeyRotatedAt?: string | null;
+  apiKeyRevokedAt?: string | null;
   targetUrl?: string;
   dryRun: boolean;
   enableLLMAudit: boolean;
   slackWebhookUrl: string;
   discordWebhookUrl: string;
   createdAt?: string;
+}
+
+export interface ProvisionedProjectResult {
+  project: Project;
+  apiKey: string;
 }
 
 export interface DeadLetterLog {
@@ -117,7 +130,7 @@ export const fetchProjects = async (token?: string): Promise<Project[]> => {
 export const createProject = async (
   params: { name?: string; projectName?: string },
   token?: string
-): Promise<Project> => {
+): Promise<ProvisionedProjectResult> => {
   const projectName = (params.projectName || params.name || '').trim();
   const response = await fetch(`${baseURL}/api/v1/projects`, {
     method: 'POST',
@@ -132,6 +145,52 @@ export const createProject = async (
   if (!response.ok) {
     const errData = await response.json().catch(() => ({}));
     throw new ApiError(errData.message || `Failed to create project (HTTP ${response.status})`, response.status, parseRetryAfter(response));
+  }
+
+  return response.json();
+};
+
+export const rotateProjectApiKey = async (
+  projectId: string,
+  token?: string,
+  expectedVersion?: number
+): Promise<ProvisionedProjectResult> => {
+  const response = await fetch(`${baseURL}/api/v1/projects/${projectId}/rotate-key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeader(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(expectedVersion !== undefined ? { expectedVersion } : {})
+  });
+
+  if (!response.ok) {
+    const errData = await response.json().catch(() => ({}));
+    throw new ApiError(errData.message || `Failed to rotate API key (HTTP ${response.status})`, response.status, parseRetryAfter(response));
+  }
+
+  return response.json();
+};
+
+export const revokeProjectApiKey = async (
+  projectId: string,
+  token?: string,
+  expectedVersion?: number
+): Promise<{ project: Project }> => {
+  const response = await fetch(`${baseURL}/api/v1/projects/${projectId}/revoke-key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...getAuthHeader(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(expectedVersion !== undefined ? { expectedVersion } : {})
+  });
+
+  if (!response.ok) {
+    const errData = await response.json().catch(() => ({}));
+    throw new ApiError(errData.message || `Failed to revoke API key (HTTP ${response.status})`, response.status, parseRetryAfter(response));
   }
 
   return response.json();
@@ -260,7 +319,12 @@ const parseRetryAfter = (response: Response): number | undefined => {
   return undefined;
 };
 
-export const fetchJailedIps = async (token?: string): Promise<JailedIp[]> => {
+export interface JailedIpsPageResponse {
+  jailedIps: JailedIp[];
+  truncated: boolean;
+}
+
+export const fetchJailedIpsPage = async (token?: string): Promise<JailedIpsPageResponse> => {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...getAuthHeader(),
@@ -274,12 +338,17 @@ export const fetchJailedIps = async (token?: string): Promise<JailedIp[]> => {
     throw new ApiError(`Failed to fetch jailed IPs: ${response.status}`, response.status, parseRetryAfter(response));
   }
   const json = await response.json();
-  // Robust unwrapping across common envelope shapes
-  if (Array.isArray(json)) return json;
-  if (Array.isArray(json.jailedIps)) return json.jailedIps;
-  if (Array.isArray(json.data)) return json.data;
-  if (Array.isArray(json.bans)) return json.bans;
-  return [];
+  const truncated = Boolean(json && !Array.isArray(json) && json.truncated === true);
+  if (Array.isArray(json)) return { jailedIps: json, truncated: false };
+  if (Array.isArray(json?.jailedIps)) return { jailedIps: json.jailedIps, truncated };
+  if (Array.isArray(json?.data)) return { jailedIps: json.data, truncated };
+  if (Array.isArray(json?.bans)) return { jailedIps: json.bans, truncated };
+  return { jailedIps: [], truncated };
+};
+
+export const fetchJailedIps = async (token?: string): Promise<JailedIp[]> => {
+  const page = await fetchJailedIpsPage(token);
+  return page.jailedIps;
 };
 
 export const unbanClientIp = async (ip: string, token?: string): Promise<void> => {
@@ -386,10 +455,13 @@ export const api = {
   getProjects,
   fetchProjects,
   createProject,
+  rotateProjectApiKey,
+  revokeProjectApiKey,
   updateProject,
   updateProjectSettings,
   getJailedIps,
   fetchJailedIps,
+  fetchJailedIpsPage,
   unbanIp,
   unbanClientIp,
   getCircuitBreakers,

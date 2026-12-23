@@ -84,11 +84,14 @@ const { UserModel } = await import('../models/User.js');
 const { ProjectModel } = await import('../models/project.js');
 const { redisClient } = await import('../config/redis.js');
 const { signControlPlaneToken } = await import('../utils/jwt.js');
+const { hashApiKey, negativeKeyCache } = await import('../utils/apiKeys.js');
 const { createApp } = await import('../index.js');
 
 (redisClient as any).disconnect();
-(redisClient as any).rateLimitIncr = async () => 1;
+(redisClient as any).rateLimitIncr = async () => [1, 1, 60];
 (redisClient as any).exists = async () => 0;
+(redisClient as any).unbanJailAtomic = async () => 0;
+(redisClient as any).scan = async () => ['0', []];
 const fakeCache = new Map<string, string>();
 (redisClient as any).get = async (k: string) => fakeCache.get(k) ?? null;
 (redisClient as any).setex = async (k: string, _ttl: number, v: string) => { fakeCache.set(k, v); return 'OK'; };
@@ -106,19 +109,25 @@ const savedProjects: any[] = [];
     }
   })
 });
-(ProjectModel as any).findOne = (filter: { _id?: any; developerId?: any; apiKey?: string }) => {
-  const match = filter.apiKey
-    ? savedProjects.find((p) => p.apiKey === filter.apiKey) || null
+(ProjectModel as any).findOne = (filter: { _id?: any; developerId?: any; apiKeyHash?: string; apiKeyStatus?: string }) => {
+  const match = filter.apiKeyHash
+    ? savedProjects.find(
+        (p) =>
+          p.apiKeyHash === filter.apiKeyHash &&
+          (!filter.apiKeyStatus || p.apiKeyStatus === filter.apiKeyStatus)
+      ) || null
     : savedProjects.find(
         (p) =>
           p._id.toString() === String(filter._id) &&
           p.developerId.toString() === String(filter.developerId)
       ) || null;
-  return {
-    select: () => ({ lean: async () => match }),
+  const queryObj: any = {
+    select: () => queryObj,
+    maxTimeMS: () => queryObj,
     lean: async () => match,
     then: (res: any, rej: any) => Promise.resolve(match).then(res, rej)
   };
+  return queryObj;
 };
 const origProjSave = (ProjectModel.prototype as any).save;
 (ProjectModel.prototype as any).save = async function (this: any) {
@@ -126,7 +135,12 @@ const origProjSave = (ProjectModel.prototype as any).save;
     _id: this._id,
     projectName: this.projectName,
     developerId: this.developerId,
-    apiKey: this.apiKey,
+    apiKeyHash: this.apiKeyHash,
+    apiKeyPrefix: this.apiKeyPrefix,
+    apiKeyLast4: this.apiKeyLast4,
+    apiKeyStatus: this.apiKeyStatus,
+    apiKeyVersion: this.apiKeyVersion,
+    apiKeyCreatedAt: this.apiKeyCreatedAt,
     targetUrl: this.targetUrl,
     dryRun: this.dryRun,
     enableLLMAudit: this.enableLLMAudit,
@@ -139,6 +153,33 @@ const origProjSave = (ProjectModel.prototype as any).save;
   else savedProjects.push(rec);
   return rec;
 };
+
+const registerSyntheticProxyProject = (rawKey: string, targetUrl: string, projectId: string) => {
+  const keyHash = hashApiKey(rawKey);
+  negativeKeyCache.delete(keyHash);
+  savedProjects.push({
+    _id: new mongoose.Types.ObjectId(),
+    projectName: projectId,
+    developerId: ownerId,
+    apiKeyHash: keyHash,
+    apiKeyPrefix: 'ag_live_',
+    apiKeyLast4: rawKey.slice(-4),
+    apiKeyStatus: 'active',
+    apiKeyVersion: 1,
+    targetUrl,
+    dryRun: true,
+    enableLLMAudit: false,
+    slackWebhookUrl: '',
+    discordWebhookUrl: '',
+    save: async function () { return this; }
+  });
+};
+
+const KEY_DENIED = `ag_live_${'1'.repeat(64)}`;
+const KEY_HTTP = `ag_live_${'2'.repeat(64)}`;
+const KEY_TLS_OK = `ag_live_${'3'.repeat(64)}`;
+const KEY_TLS_UNTRUSTED = `ag_live_${'4'.repeat(64)}`;
+const KEY_TLS_MISMATCH = `ag_live_${'5'.repeat(64)}`;
 
 let passed = 0;
 let failed = 0;
@@ -351,6 +392,8 @@ try {
   const ownerToken = signControlPlaneToken(ownerId.toString());
   const otherToken = signControlPlaneToken(otherUserId.toString());
 
+  let createdProjectApiKey = '';
+
   await test('mounted POST/PUT /api/v1/projects enforces owner authz and preserves existing settings on invalid update', async () => {
     const createRes = await fetch(`${prodBase}/api/v1/projects`, {
       method: 'POST',
@@ -360,7 +403,10 @@ try {
     });
     assert.equal(createRes.status, 201);
     const created = (await createRes.json()) as any;
-    const projId = created._id;
+    const projId = created.project._id;
+    createdProjectApiKey = created.apiKey;
+    assert.equal(created.project.apiKey, undefined);
+    assert.equal(created.project.apiKeyHash, undefined);
 
     assert.equal((await fetch(`${prodBase}/api/v1/projects/${projId}`, {
       method: 'PUT',
@@ -378,15 +424,15 @@ try {
     assert.equal(savedProjects.find((p) => String(p._id) === projId)?.projectName, 'My App');
   });
 
-  await test('production policy blocks cached private target and blank target (zero hits on denied fixture)', async () => {
-    fakeCache.set('project:ag_denied', JSON.stringify({ targetUrl: `http://127.0.0.1:${deniedPort}`, projectId: 'p1' }));
-    assert.equal((await fetch(`${prodBase}/x`, { headers: { 'x-aegis-api-key': 'ag_denied' }, signal: AbortSignal.timeout(3000) })).status, 503);
-    assert.equal((await fetch(`${prodBase}/x`, { headers: { 'x-aegis-api-key': savedProjects[0].apiKey }, signal: AbortSignal.timeout(3000) })).status, 503);
+  await test('production policy blocks persisted private target and blank target (zero hits on denied fixture)', async () => {
+    registerSyntheticProxyProject(KEY_DENIED, `http://127.0.0.1:${deniedPort}`, 'p1');
+    assert.equal((await fetch(`${prodBase}/x`, { headers: { 'x-aegis-api-key': KEY_DENIED }, signal: AbortSignal.timeout(3000) })).status, 503);
+    assert.equal((await fetch(`${prodBase}/x`, { headers: { 'x-aegis-api-key': createdProjectApiKey }, signal: AbortSignal.timeout(3000) })).status, 503);
     assert.equal(deniedHits, 0);
   });
 
   await test('R09: sanitizes standard, Connection-nominated, Expect: 100-continue (fresh capture), and keeps body/Auth/Cookie intact', async () => {
-    fakeCache.set('project:ag_http_key', JSON.stringify({ targetUrl: `http://fixture.test:${httpPort}`, projectId: 'p_h' }));
+    registerSyntheticProxyProject(KEY_HTTP, `http://fixture.test:${httpPort}`, 'p_h');
     const payload = JSON.stringify({ hello: 'world' });
     const parsedBase = new URL(testBase);
 
@@ -417,7 +463,7 @@ try {
     lastHttpHeaders = {}; lastHttpBody = '';
     const hitsBefore1 = httpHitCount;
     const status1 = await sendRaw('/echo', {
-      'x-api-key': 'ag_http_key',
+      'x-api-key': KEY_HTTP,
       'Authorization': 'Bearer upstream-jwt',
       'Cookie': 'sid=upstream_cookie',
       'X-Forwarded-For': '1.2.3.4',
@@ -448,7 +494,7 @@ try {
     const expectPayload = JSON.stringify({ expect: 'verified' });
     const status2 = await sendRaw('/expect-test', {
       'Expect': '100-continue',
-      'x-aegis-api-key': 'ag_http_key',
+      'x-aegis-api-key': KEY_HTTP,
       'X-User-Role': 'operator',
       'X-Forwarded-For': '8.8.8.8'
     }, expectPayload);
@@ -463,7 +509,7 @@ try {
     // Keep-alive origin isolation check: two sequential requests hit their own origin cleanly
     const redirRes = await fetch(`${testBase}/redir`, {
       redirect: 'manual',
-      headers: { 'x-aegis-api-key': 'ag_http_key' },
+      headers: { 'x-aegis-api-key': KEY_HTTP },
       signal: AbortSignal.timeout(3000)
     });
     assert.equal(redirRes.status, 302);
@@ -471,9 +517,9 @@ try {
   });
 
   await test('R10: real HTTPS proxy accepts trusted CA+matching host (SNI/Host verified), rejects untrusted cert and hostname mismatch', async () => {
-    fakeCache.set('project:ag_tls_ok', JSON.stringify({ targetUrl: `https://fixture.test:${httpsValidPort}`, projectId: 'p_tls' }));
+    registerSyntheticProxyProject(KEY_TLS_OK, `https://fixture.test:${httpsValidPort}`, 'p_tls');
     const okRes = await fetch(`${testBase}/secure`, {
-      headers: { 'x-aegis-api-key': 'ag_tls_ok', 'X-User-Role': 'spoof', 'Authorization': 'Bearer real-app-token' },
+      headers: { 'x-aegis-api-key': KEY_TLS_OK, 'X-User-Role': 'spoof', 'Authorization': 'Bearer real-app-token' },
       signal: AbortSignal.timeout(3000)
     });
     assert.equal(okRes.status, 200);
@@ -482,11 +528,11 @@ try {
     assert.equal(lastHttpsHeaders['x-user-role'], undefined);
     assert.equal(lastHttpsHeaders['authorization'], 'Bearer real-app-token');
 
-    fakeCache.set('project:ag_tls_untrusted', JSON.stringify({ targetUrl: `https://fixture.test:${httpsUntrustedPort}`, projectId: 'p_tls2' }));
-    assert.equal((await fetch(`${testBase}/secure`, { headers: { 'x-aegis-api-key': 'ag_tls_untrusted' }, signal: AbortSignal.timeout(3000) })).status, 503);
+    registerSyntheticProxyProject(KEY_TLS_UNTRUSTED, `https://fixture.test:${httpsUntrustedPort}`, 'p_tls2');
+    assert.equal((await fetch(`${testBase}/secure`, { headers: { 'x-aegis-api-key': KEY_TLS_UNTRUSTED }, signal: AbortSignal.timeout(3000) })).status, 503);
 
-    fakeCache.set('project:ag_tls_mismatch', JSON.stringify({ targetUrl: `https://fixture.test:${httpsWrongHostPort}`, projectId: 'p_tls3' }));
-    assert.equal((await fetch(`${testBase}/secure`, { headers: { 'x-aegis-api-key': 'ag_tls_mismatch' }, signal: AbortSignal.timeout(3000) })).status, 503);
+    registerSyntheticProxyProject(KEY_TLS_MISMATCH, `https://fixture.test:${httpsWrongHostPort}`, 'p_tls3');
+    assert.equal((await fetch(`${testBase}/secure`, { headers: { 'x-aegis-api-key': KEY_TLS_MISMATCH }, signal: AbortSignal.timeout(3000) })).status, 503);
   });
 
   console.log('\n--- 3. Task 2: Real HTTP/HTTPS Synthetic Health Probe Closeout ---');

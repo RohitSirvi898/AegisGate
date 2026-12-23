@@ -47,14 +47,14 @@ export default function TenantProvisioning({ token, onProjectCreated, onUnauthor
     setError(null);
     setLoading(true);
     try {
-      const newProj = await createProject({ name: projectName.trim(), projectName: projectName.trim() }, token);
+      const result = await createProject({ name: projectName.trim(), projectName: projectName.trim() }, token);
       if (gen !== sessionGenRef.current) return;
       setProvisioned({
-        _id: newProj._id,
-        projectName: newProj.projectName,
-        apiKey: newProj.apiKey
+        _id: result.project._id,
+        projectName: result.project.projectName,
+        apiKey: result.apiKey
       });
-      if (onProjectCreated) onProjectCreated(newProj);
+      if (onProjectCreated) onProjectCreated(result.project);
     } catch (err: any) {
       if (gen !== sessionGenRef.current) return;
       setProvisioned(null);

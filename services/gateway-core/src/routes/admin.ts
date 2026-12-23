@@ -46,16 +46,17 @@ adminRouter.use(requireAuth, requireOperator);
 
 adminRouter.get(['/jailed-ips', '/jail'], async (req: AuthRequest, res: Response) => {
   try {
-    const jailedIps = await getJailedIpsStrict();
+    const { items: jailedIps, truncated } = await getJailedIpsStrict();
     logAdminAction(req, res, {
       action: 'list_jailed_ips',
       outcome: 'allowed',
       statusCode: 200,
-      target: `count=${jailedIps.length}`
+      target: `count=${jailedIps.length}${truncated ? ',truncated=true' : ''}`
     });
     return res.status(200).json({
       success: true,
-      jailedIps
+      jailedIps,
+      truncated
     });
   } catch (err: any) {
     console.error('❌ Failed to retrieve jailed IPs:', err?.message || err);

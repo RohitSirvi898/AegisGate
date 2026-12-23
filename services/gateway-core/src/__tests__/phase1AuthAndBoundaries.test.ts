@@ -34,7 +34,7 @@ const { createApp } = await import('../index.js');
 // Stub Redis operations in-memory so tests run isolated without external dependencies
 const fakeRedisKeys = new Map<string, { value: string; ttl: number }>();
 (redisClient as any).disconnect();
-(redisClient as any).rateLimitIncr = async () => 1;
+(redisClient as any).rateLimitIncr = async () => [1, 1, 60];
 (redisClient as any).exists = async (key: string) => (fakeRedisKeys.has(key) ? 1 : 0);
 (redisClient as any).keys = async (pattern: string) => {
   const prefix = pattern.replace(/\*$/, '');
@@ -47,6 +47,17 @@ const fakeRedisKeys = new Map<string, { value: string; ttl: number }>();
     if (fakeRedisKeys.delete(k)) removed++;
   }
   return removed;
+};
+(redisClient as any).unbanJailAtomic = async (jailKey: string, abuseKey: string) => {
+  const deleted = fakeRedisKeys.delete(jailKey) ? 1 : 0;
+  if (deleted > 0) {
+    fakeRedisKeys.delete(abuseKey);
+  }
+  return deleted;
+};
+(redisClient as any).scan = async (_cursor: string, _matchFlag: string, pattern: string) => {
+  const prefix = pattern.replace(/\*$/, '');
+  return ['0', [...fakeRedisKeys.keys()].filter((k) => k.startsWith(prefix))];
 };
 
 // In-memory fixture stores for MongoDB models

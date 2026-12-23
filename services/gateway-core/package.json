@@ -7,8 +7,9 @@
     "dev": "tsx watch ./src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "tsx src/__tests__/hardening.test.ts && tsx src/__tests__/latencyTracker.test.ts && tsx src/__tests__/phase1AuthAndBoundaries.test.ts && tsx src/__tests__/phase2NetworkSecurity.test.ts",
+    "test": "tsx src/__tests__/hardening.test.ts && tsx src/__tests__/latencyTracker.test.ts && tsx src/__tests__/phase1AuthAndBoundaries.test.ts && tsx src/__tests__/phase2NetworkSecurity.test.ts && tsx src/__tests__/phase3IngressAndKeys.test.ts",
     "test:integration": "tsx src/__tests__/phase1Integration.test.ts",
+    "test:phase3:integration": "tsx src/__tests__/phase3Integration.test.ts",
     "lint": "tsc --noEmit"
   },
   "keywords": [],
@@ -21,7 +22,7 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "http-proxy-middleware": "^3.0.5",
+    "http-proxy": "1.18.1",
     "ioredis": "^5.10.1",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.6.2"
@@ -31,7 +32,7 @@
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
-    "@types/http-proxy-middleware": "^0.19.3",
+    "@types/http-proxy": "1.17.17",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^25.9.1",
     "tsx": "^4.22.3",

@@ -3,13 +3,17 @@ import { ServerResponse } from 'node:http';
 
 import type { NextFunction, Request, Response } from 'express';
 
+import { isAuthPath } from './routes.js';
 import { recordTelemetryEvent } from './telemetry.js';
 
 export type GatewayErrorCode =
+  | 'bad_request'
   | 'invalid_or_missing_credentials'
   | 'ip_jailed'
   | 'request_blocked'
+  | 'conflict'
   | 'payload_too_large'
+  | 'unsupported_media_type'
   | 'rate_limited'
   | 'upstream_unavailable'
   | 'upstream_saturated'
@@ -29,10 +33,13 @@ export interface SendGatewayErrorOptions {
 }
 
 export const DEFAULT_STATUS_CODES: Record<GatewayErrorCode, number> = {
+  bad_request: 400,
   invalid_or_missing_credentials: 401,
   ip_jailed: 403,
   request_blocked: 403,
+  conflict: 409,
   payload_too_large: 413,
+  unsupported_media_type: 415,
   rate_limited: 429,
   upstream_unavailable: 503,
   upstream_saturated: 503,
@@ -40,26 +47,41 @@ export const DEFAULT_STATUS_CODES: Record<GatewayErrorCode, number> = {
   upstream_timeout: 504
 };
 
+const SAFE_REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function isSafeRequestId(candidate: unknown): candidate is string {
+  return typeof candidate === 'string' && SAFE_REQUEST_ID_REGEX.test(candidate);
+}
+
+function isSensitiveTelemetryPath(pathOrUrl: string): boolean {
+  if (isAuthPath(pathOrUrl)) return true;
+  const lower = pathOrUrl.toLowerCase();
+  return lower.includes('/rotate-key') || lower.includes('/revoke-key');
+}
+
 export function getOrSetRequestId(req?: Request, res?: Response | ServerResponse): string {
   let requestId: string | undefined;
 
   if (req) {
-    if ((req as any).requestId && typeof (req as any).requestId === 'string') {
+    if (isSafeRequestId((req as any).requestId)) {
       requestId = (req as any).requestId;
     } else {
       const rawHeader = req.headers['x-request-id'];
-      if (typeof rawHeader === 'string' && rawHeader.trim().length > 0) {
-        requestId = rawHeader.trim();
-      } else if (Array.isArray(rawHeader) && rawHeader[0] && rawHeader[0].trim().length > 0) {
-        requestId = rawHeader[0].trim();
+      const candidate = typeof rawHeader === 'string'
+        ? rawHeader.trim()
+        : Array.isArray(rawHeader) && typeof rawHeader[0] === 'string'
+          ? rawHeader[0].trim()
+          : '';
+      if (isSafeRequestId(candidate)) {
+        requestId = candidate;
       }
     }
   }
 
   if (!requestId && res && !res.headersSent) {
     const existingResHeader = res.getHeader('x-request-id');
-    if (typeof existingResHeader === 'string' && existingResHeader.trim().length > 0) {
-      requestId = existingResHeader.trim();
+    if (isSafeRequestId(existingResHeader)) {
+      requestId = existingResHeader;
     }
   }
 
@@ -91,7 +113,7 @@ export function sendGatewayError(
     res.setHeader('X-Request-Id', requestId);
 
     if (errorCode === 'rate_limited' && options?.retryAfterSeconds !== undefined) {
-      res.setHeader('Retry-After', options.retryAfterSeconds.toString());
+      res.setHeader('Retry-After', Math.max(1, Math.ceil(options.retryAfterSeconds)).toString());
     }
 
     if (options?.headers) {
@@ -114,6 +136,8 @@ export function sendGatewayError(
 
     if (req) {
       try {
+        const reqPath = req.originalUrl || req.url || '/';
+        const sensitive = isSensitiveTelemetryPath(reqPath);
         recordTelemetryEvent({
           requestId,
           timestamp: new Date().toISOString(),
@@ -121,14 +145,14 @@ export function sendGatewayError(
           apiKeyId: (req as any).apiKeyId,
           clientIp: (req as any).clientIp || req.socket?.remoteAddress || '127.0.0.1',
           method: req.method || 'GET',
-          path: req.originalUrl || req.url || '/',
+          path: reqPath,
           statusCode,
           errorCode,
           rule: options?.rule || (req as any).matchedRule,
           summary: options?.summary,
-          headers: req.headers,
-          query: req.query,
-          rawBody: (req as any).rawBody || req.body
+          headers: sensitive ? undefined : req.headers,
+          query: sensitive ? undefined : req.query,
+          rawBody: sensitive ? undefined : ((req as any).rawBody || req.body)
         });
       } catch {
         // Suppress telemetry errors to ensure client receives error response

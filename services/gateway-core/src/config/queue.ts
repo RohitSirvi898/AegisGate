@@ -112,10 +112,18 @@ const drainPendingMessages = async (): Promise<void> => {
   }
 };
 
-// Publishes threat payload to exchange with fail-open fallback to in-memory buffer if broker is down
+// Publishes threat payload to exchange with fail-open fallback to in-memory buffer if broker is down.
+// R26: NEVER buffer or publish unsanitized payloads after an error.
 export const publishThreatLog = async (payload: object): Promise<void> => {
+  let sanitizedPayload: any;
   try {
-    const sanitizedPayload = sanitizePayload(payload);
+    sanitizedPayload = sanitizePayload(payload);
+  } catch {
+    console.error('🐇 [Aegis Message Bus] Failed to sanitize telemetry payload; dropping to prevent secret leak.');
+    return;
+  }
+
+  try {
     const chan = channel;
     if (!chan) {
       pendingMessages.push(sanitizedPayload);
@@ -130,7 +138,15 @@ export const publishThreatLog = async (payload: object): Promise<void> => {
     if (!published) {
       pendingMessages.push(sanitizedPayload);
     }
-  } catch (error: any) {
-    pendingMessages.push(payload);
+  } catch {
+    pendingMessages.push(sanitizedPayload);
   }
 };
+
+export function getPendingMessagesForTest(): ReadonlyArray<object> {
+  return pendingMessages;
+}
+
+export function clearPendingMessagesForTest(): void {
+  pendingMessages.length = 0;
+}

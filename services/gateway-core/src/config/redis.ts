@@ -14,6 +14,10 @@ declare module 'ioredis' {
       key: string,
       expiryInSeconds: string | number,
       maxLimit: string | number
+    ): Promise<[number, number, number]>;
+    unbanJailAtomic(
+      jailKey: string,
+      abuseKey: string
     ): Promise<number>;
   }
 }
@@ -22,39 +26,57 @@ const REDIS_URL = process.env.REDIS_URL;
 const REDIS_HOST = process.env.REDIS_HOST || 'localhost';
 const REDIS_PORT = Number(process.env.REDIS_PORT) || 6379;
 
+const COMMON_REDIS_OPTIONS = {
+  maxRetriesPerRequest: 3,
+  enableOfflineQueue: false,
+  commandTimeout: 1000,
+  retryStrategy(times: number) {
+    return Math.min(times * 50, 2000);
+  }
+};
+
 export const redisClient = REDIS_URL
-  ? new Redis(REDIS_URL, {
-      maxRetriesPerRequest: 3,
-      retryStrategy(times) {
-        return Math.min(times * 50, 2000);
-      }
-    })
+  ? new Redis(REDIS_URL, COMMON_REDIS_OPTIONS)
   : new Redis({
       host: REDIS_HOST,
       port: REDIS_PORT,
-      maxRetriesPerRequest: 3,
-      retryStrategy(times) {
-        return Math.min(times * 50, 2000);
-      }
+      ...COMMON_REDIS_OPTIONS
     });
 
-// Atomic fixed-window counter: increments hit count, sets initial TTL, and checks against max threshold
+// Atomic fixed-window counter: increments hit count, ensures TTL, returns { allowed, current, ttl }.
 redisClient.defineCommand('rateLimitIncr', {
   numberOfKeys: 1,
   lua: `
+    local expiry = tonumber(ARGV[1])
+    local maxLimit = tonumber(ARGV[2])
     local current = redis.call("INCR", KEYS[1])
-    if tonumber(current) == 1 then
-      redis.call("EXPIRE", KEYS[1], ARGV[1])
+    local ttl = redis.call("TTL", KEYS[1])
+    if tonumber(current) == 1 or tonumber(ttl) < 0 then
+      redis.call("EXPIRE", KEYS[1], expiry)
+      ttl = expiry
     end
-    if tonumber(current) > tonumber(ARGV[2]) then
-      return 0
-    else
-      return 1
+    local allowed = 1
+    if tonumber(current) > maxLimit then
+      allowed = 0
     end
+    return { allowed, current, ttl }
   `
 });
 
-// Atomic sliding-window log: prunes expired scores, checks set cardinality, and appends current timestamp member
+// Atomic unban: deletes jail key and, only if present, clears companion abuse counter.
+redisClient.defineCommand('unbanJailAtomic', {
+  numberOfKeys: 2,
+  lua: `
+    local deleted = redis.call("DEL", KEYS[1])
+    if tonumber(deleted) > 0 then
+      redis.call("DEL", KEYS[2])
+      return 1
+    end
+    return 0
+  `
+});
+
+// Atomic sliding-window log (retained for compatibility)
 redisClient.defineCommand('slidingWindowRateLimit', {
   numberOfKeys: 1,
   lua: `

@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { useToast } from '../context/ToastContext';
-import { ApiError, updateProjectSettings, type Project } from '../services/api';
+import {
+  ApiError,
+  revokeProjectApiKey,
+  rotateProjectApiKey,
+  updateProjectSettings,
+  type Project
+} from '../services/api';
 import { CopyIcon, EyeIcon } from './Icons';
 
 interface ProjectSettingsProps {
@@ -27,6 +33,9 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
   const [unmaskDiscord, setUnmaskDiscord] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [keyActionLoading, setKeyActionLoading] = useState<boolean>(false);
+  const [confirmKeyAction, setConfirmKeyAction] = useState<'rotate' | 'revoke' | null>(null);
+  const [rotatedApiKey, setRotatedApiKey] = useState<string | null>(null);
   const requestGenRef = useRef<number>(0);
 
   const { showToast } = useToast();
@@ -35,6 +44,9 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
     requestGenRef.current++;
     setSaving(false);
     setSaveError(null);
+    setKeyActionLoading(false);
+    setConfirmKeyAction(null);
+    setRotatedApiKey(null);
     setUnmaskSlack(false);
     setUnmaskDiscord(false);
     if (token) {
@@ -72,6 +84,62 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
     if (!idToCopy) return;
     navigator.clipboard?.writeText(idToCopy);
     showToast('Copied');
+  };
+
+  const handleRotateKey = async () => {
+    if (!token || !activeProject) return;
+    const gen = requestGenRef.current;
+    setSaveError(null);
+    setConfirmKeyAction(null);
+    setKeyActionLoading(true);
+    try {
+      const result = await rotateProjectApiKey(activeProject._id, token, activeProject.apiKeyVersion);
+      if (gen !== requestGenRef.current) return;
+      setRotatedApiKey(result.apiKey);
+      if (onProjectUpdated) onProjectUpdated(result.project);
+      showToast('API key rotated');
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      const msg = err?.message || 'Failed to rotate API key.';
+      setSaveError(msg);
+      showToast(msg);
+    } finally {
+      if (gen === requestGenRef.current) {
+        setKeyActionLoading(false);
+      }
+    }
+  };
+
+  const handleRevokeKey = async () => {
+    if (!token || !activeProject) return;
+    const gen = requestGenRef.current;
+    setSaveError(null);
+    setConfirmKeyAction(null);
+    setKeyActionLoading(true);
+    try {
+      const result = await revokeProjectApiKey(activeProject._id, token, activeProject.apiKeyVersion);
+      if (gen !== requestGenRef.current) return;
+      setRotatedApiKey(null);
+      if (onProjectUpdated) onProjectUpdated(result.project);
+      showToast('API key revoked');
+    } catch (err: any) {
+      if (gen !== requestGenRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        if (onUnauthorized) onUnauthorized();
+        return;
+      }
+      const msg = err?.message || 'Failed to revoke API key.';
+      setSaveError(msg);
+      showToast(msg);
+    } finally {
+      if (gen === requestGenRef.current) {
+        setKeyActionLoading(false);
+      }
+    }
   };
 
   const handleSave = async (e?: React.FormEvent) => {
@@ -160,6 +228,99 @@ export default function ProjectSettings({ activeProject, token, onProjectUpdated
           >
             <CopyIcon size={16} />
           </span>
+        )}
+      </div>
+
+      {/* API Key Lifecycle */}
+      <div className="card" style={{ display: 'grid', gap: '16px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span className="ct">API key</span>
+          <span
+            className="p"
+            style={{
+              ['--c' as any]:
+                (activeProject?.apiKeyStatus || 'active') === 'active'
+                  ? 'var(--ok)'
+                  : 'var(--crit)'
+            }}
+          >
+            <i></i>
+            {activeProject?.apiKeyStatus || 'active'}
+          </span>
+        </div>
+
+        <div className="kv">
+          <span style={{ color: 'var(--t3)' }}>Key identifier</span>
+          <span className="mono">
+            {activeProject?.apiKeyPrefix || 'ag_live_'}••••{activeProject?.apiKeyLast4 || '0000'}
+            {activeProject?.apiKeyVersion ? ` (v${activeProject.apiKeyVersion})` : ''}
+          </span>
+        </div>
+
+        {rotatedApiKey && (
+          <div className="in" style={{ display: 'grid', gap: '8px', padding: '12px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
+              <span className="mono" style={{ wordBreak: 'break-all' }}>{rotatedApiKey}</span>
+              <button
+                type="button"
+                className="sc sm"
+                onClick={() => {
+                  navigator.clipboard?.writeText(rotatedApiKey);
+                  showToast('Copied');
+                }}
+              >
+                Copy
+              </button>
+            </div>
+            <div className="cap" style={{ color: '#E6D6A0' }}>
+              Save this new API key now. For security reasons, it cannot be viewed again.
+            </div>
+          </div>
+        )}
+
+        {confirmKeyAction === 'rotate' ? (
+          <div className="nt" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', margin: 0 }}>
+            <span>Rotating invalidates the current API key immediately. Continue?</span>
+            <span style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" className="sc sm" onClick={() => setConfirmKeyAction(null)} disabled={keyActionLoading}>
+                Cancel
+              </button>
+              <button type="button" className="pr sm" onClick={() => handleRotateKey()} disabled={keyActionLoading}>
+                {keyActionLoading ? 'Rotating...' : 'Confirm rotate'}
+              </button>
+            </span>
+          </div>
+        ) : confirmKeyAction === 'revoke' ? (
+          <div className="nt" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', margin: 0 }}>
+            <span>Revoking disables gateway access for this project immediately. Continue?</span>
+            <span style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" className="sc sm" onClick={() => setConfirmKeyAction(null)} disabled={keyActionLoading}>
+                Cancel
+              </button>
+              <button type="button" className="pr sm" onClick={() => handleRevokeKey()} disabled={keyActionLoading}>
+                {keyActionLoading ? 'Revoking...' : 'Confirm revoke'}
+              </button>
+            </span>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: '8px' }}>
+            <button
+              type="button"
+              className="sc sm"
+              disabled={!token || !activeProject || keyActionLoading}
+              onClick={() => setConfirmKeyAction('rotate')}
+            >
+              Rotate API key
+            </button>
+            <button
+              type="button"
+              className="sc sm"
+              disabled={!token || !activeProject || keyActionLoading || activeProject?.apiKeyStatus === 'revoked'}
+              onClick={() => setConfirmKeyAction('revoke')}
+            >
+              Revoke API key
+            </button>
+          </div>
         )}
       </div>
 

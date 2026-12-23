@@ -127,6 +127,7 @@ try {
   const { ProjectModel } = await import('../models/project.js');
   const { DeadLetterModel } = await import('../models/deadLetter.js');
   const { signControlPlaneToken } = await import('../utils/jwt.js');
+  const { generateApiKey } = await import('../utils/apiKeys.js');
   const { createApp } = await import('../index.js');
 
   let passed = 0;
@@ -195,15 +196,25 @@ try {
     const tokenA = signControlPlaneToken(String(tenantA._id));
     const tokenOp = signControlPlaneToken(String(operator._id));
 
+    const keyA = generateApiKey();
+    const keyB = generateApiKey();
     const projectA = await ProjectModel.create({
       projectName: `Integration A ${runId}`,
       developerId: tenantA._id,
-      apiKey: `ag_int_${crypto.randomBytes(12).toString('hex')}`
+      apiKeyHash: keyA.keyHash,
+      apiKeyPrefix: keyA.keyPrefix,
+      apiKeyLast4: keyA.keyLast4,
+      apiKeyStatus: 'active',
+      apiKeyVersion: 1
     });
     const projectB = await ProjectModel.create({
       projectName: `Integration B ${runId}`,
       developerId: tenantB._id,
-      apiKey: `ag_int_${crypto.randomBytes(12).toString('hex')}`
+      apiKeyHash: keyB.keyHash,
+      apiKeyPrefix: keyB.keyPrefix,
+      apiKeyLast4: keyB.keyLast4,
+      apiKeyStatus: 'active',
+      apiKeyVersion: 1
     });
 
     const dlqA = await DeadLetterModel.create({
@@ -292,8 +303,8 @@ try {
       const results = await Promise.all(
         Array.from({ length: 10 }, () => redisClient.rateLimitIncr(key, 60, 4))
       );
-      const allowed = results.filter((r) => r === 1).length;
-      const denied = results.filter((r) => r === 0).length;
+      const allowed = results.filter((r) => Number(r[0]) === 1).length;
+      const denied = results.filter((r) => Number(r[0]) === 0).length;
       assert.equal(allowed, 4);
       assert.equal(denied, 6);
     });

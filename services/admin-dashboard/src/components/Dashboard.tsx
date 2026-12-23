@@ -79,9 +79,9 @@ const MOCK_METRICS = {
 };
 
 const MOCK_PROJECTS: Project[] = [
-  { _id: 'proj_smartbill', projectName: 'SmartBill AI', apiKey: 'ag_live_1', dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' },
-  { _id: 'proj_pregatrack', projectName: 'PregaTrack', apiKey: 'ag_live_2', dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' },
-  { _id: 'proj_payments', projectName: 'payments-api', apiKey: 'ag_live_3', dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' }
+  { _id: 'proj_smartbill', projectName: 'SmartBill AI', apiKeyPrefix: 'ag_live_', apiKeyLast4: 'a1b2', apiKeyStatus: 'active', apiKeyVersion: 1, dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' },
+  { _id: 'proj_pregatrack', projectName: 'PregaTrack', apiKeyPrefix: 'ag_live_', apiKeyLast4: 'c3d4', apiKeyStatus: 'active', apiKeyVersion: 1, dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' },
+  { _id: 'proj_payments', projectName: 'payments-api', apiKeyPrefix: 'ag_live_', apiKeyLast4: 'e5f6', apiKeyStatus: 'active', apiKeyVersion: 1, dryRun: false, enableLLMAudit: true, slackWebhookUrl: '', discordWebhookUrl: '' }
 ];
 
 const MOCK_CIRCUIT_BREAKERS: CircuitBreakerRecord[] = [
@@ -265,6 +265,7 @@ export default function Dashboard() {
     stats,
     circuitBreakers,
     jailedIps,
+    jailedIpsTruncated,
     setJailedIps,
     connectionStatus,
     refetch
@@ -724,8 +725,15 @@ export default function Dashboard() {
             <div className="card" style={{ minHeight: '440px', display: 'flex', flexDirection: 'column' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
                 <span className="ct">Jailed IPs</span>
-                <span className="p" style={{ ['--c' as any]: 'var(--low)' }}>
-                  {jailedIps.length} banned
+                <span style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  {jailedIpsTruncated && (
+                    <span className="cap" style={{ color: '#E6D6A0' }}>
+                      Truncated
+                    </span>
+                  )}
+                  <span className="p" style={{ ['--c' as any]: 'var(--low)' }}>
+                    {jailedIps.length} banned
+                  </span>
                 </span>
               </div>
 

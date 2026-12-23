@@ -3,10 +3,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   fetchCircuitBreakers,
-  fetchJailedIps,
+  fetchJailedIpsPage,
   fetchTelemetry,
   type CircuitBreakerRecord,
   type JailedIpRecord,
+  type JailedIpsPageResponse,
   type LatencyOverhead,
   type TelemetryResponse,
   type TelemetryStats
@@ -103,6 +104,7 @@ export const useThreatTelemetry = (
   const [stats, setStats] = useState<TelemetryStats>(EMPTY_STATS);
   const [circuitBreakers, setCircuitBreakers] = useState<CircuitBreakerRecord[]>([]);
   const [jailedList, setJailedList] = useState<PrototypeJailItem[]>([]);
+  const [jailedIpsTruncated, setJailedIpsTruncated] = useState<boolean>(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('unauthenticated');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +141,7 @@ export const useThreatTelemetry = (
     if (!token || userRole !== 'operator') {
       setCircuitBreakers([]);
       setJailedList([]);
+      setJailedIpsTruncated(false);
     }
     resolvePendingRefetches({ ok: false, message: 'Session or project changed.' });
   }, [activeProjectId, token, userRole]);
@@ -207,9 +210,9 @@ export const useThreatTelemetry = (
             ? fetchCircuitBreakers(currentToken)
             : Promise.resolve(null);
 
-        const jailedPromise: Promise<JailedIpRecord[] | null> =
+        const jailedPromise: Promise<JailedIpsPageResponse | null> =
           isOperator
-            ? fetchJailedIps(currentToken)
+            ? fetchJailedIpsPage(currentToken)
             : Promise.resolve(null);
 
         const [telemetryResult, breakersResult, jailedResult] = await Promise.allSettled([
@@ -298,7 +301,9 @@ export const useThreatTelemetry = (
           }
 
           if (jailedResult.status === 'fulfilled') {
-            setJailedList(formatJailedIps(jailedResult.value || []));
+            const page = jailedResult.value;
+            setJailedList(formatJailedIps(page?.jailedIps || []));
+            setJailedIpsTruncated(Boolean(page?.truncated));
             adminSucceeded = true;
           } else {
             adminFailed = true;
@@ -417,6 +422,7 @@ export const useThreatTelemetry = (
     setCircuitBreakers,
     jailedIps: jailedList,
     setJailedIps: setJailedList,
+    jailedIpsTruncated,
     jailedList,
     setJailedList,
     connectionStatus,

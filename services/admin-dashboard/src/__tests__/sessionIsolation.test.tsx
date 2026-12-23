@@ -163,13 +163,19 @@ async function main() {
       deferredCreate.resolve(
         new Response(
           JSON.stringify({
-            _id: 'proj_secret_a',
-            projectName: 'Session A Secret Project',
-            apiKey: 'ag_live_secret_from_session_a',
-            dryRun: false,
-            enableLLMAudit: true,
-            slackWebhookUrl: '',
-            discordWebhookUrl: ''
+            project: {
+              _id: 'proj_secret_a',
+              projectName: 'Session A Secret Project',
+              apiKeyPrefix: 'ag_live_',
+              apiKeyLast4: 'on_a',
+              apiKeyStatus: 'active',
+              apiKeyVersion: 1,
+              dryRun: false,
+              enableLLMAudit: true,
+              slackWebhookUrl: '',
+              discordWebhookUrl: ''
+            },
+            apiKey: 'ag_live_secret_from_session_a'
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } }
         )
@@ -186,13 +192,19 @@ async function main() {
     fetchHandler = async () =>
       new Response(
         JSON.stringify({
-          _id: 'proj_logout_test',
-          projectName: 'Logout Project',
-          apiKey: 'ag_live_should_disappear_on_logout',
-          dryRun: false,
-          enableLLMAudit: true,
-          slackWebhookUrl: '',
-          discordWebhookUrl: ''
+          project: {
+            _id: 'proj_logout_test',
+            projectName: 'Logout Project',
+            apiKeyPrefix: 'ag_live_',
+            apiKeyLast4: 'gout',
+            apiKeyStatus: 'active',
+            apiKeyVersion: 1,
+            dryRun: false,
+            enableLLMAudit: true,
+            slackWebhookUrl: '',
+            discordWebhookUrl: ''
+          },
+          apiKey: 'ag_live_should_disappear_on_logout'
         }),
         { status: 201, headers: { 'Content-Type': 'application/json' } }
       );
@@ -234,7 +246,9 @@ async function main() {
     const projectA: Project = {
       _id: 'proj_a',
       projectName: 'Project A',
-      apiKey: 'ag_a',
+      apiKeyPrefix: 'ag_live_',
+      apiKeyLast4: '000a',
+      apiKeyStatus: 'active',
       targetUrl: 'https://a.example.com',
       dryRun: false,
       enableLLMAudit: true,
@@ -244,7 +258,9 @@ async function main() {
     const projectB: Project = {
       _id: 'proj_b',
       projectName: 'Project B',
-      apiKey: 'ag_b',
+      apiKeyPrefix: 'ag_live_',
+      apiKeyLast4: '000b',
+      apiKeyStatus: 'active',
       targetUrl: 'https://b.example.com',
       dryRun: true,
       enableLLMAudit: false,
@@ -478,6 +494,127 @@ async function main() {
     const settled = await pendingPromise;
     assert.equal(settled.ok, false);
     assert.match(settled.message || '', /unmounted/i);
+  });
+
+  await test('R22: ProjectSettings rotate shows one-time key, sends expectedVersion, revoke clears it, and session change drops stale rotate', async () => {
+    const projectV1: Project = {
+      _id: 'proj_rot',
+      projectName: 'Rotate Me',
+      apiKeyPrefix: 'ag_live_',
+      apiKeyLast4: '1111',
+      apiKeyStatus: 'active',
+      apiKeyVersion: 3,
+      targetUrl: 'https://api.example.com',
+      dryRun: false,
+      enableLLMAudit: true,
+      slackWebhookUrl: '',
+      discordWebhookUrl: ''
+    };
+
+    const updatedProjects: Project[] = [];
+    const deferredRotate = createDeferred<Response>();
+    let capturedRotateBody: any = null;
+    fetchHandler = async (url, options) => {
+      if (url.endsWith('/rotate-key')) {
+        capturedRotateBody = JSON.parse(String(options?.body || '{}'));
+        return deferredRotate.promise;
+      }
+      if (url.endsWith('/revoke-key')) {
+        return new Response(
+          JSON.stringify({
+            project: { ...projectV1, apiKeyStatus: 'revoked', apiKeyVersion: 5 }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const view = await renderInto(
+      React.createElement(ToastProvider, null,
+        React.createElement(ProjectSettings, {
+          activeProject: projectV1,
+          token: 'tok_a',
+          onProjectUpdated: (p) => updatedProjects.push(p)
+        })
+      )
+    );
+
+    const findButton = (label: string) =>
+      Array.from(view.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === label) as HTMLButtonElement;
+
+    await act(async () => {
+      findButton('Rotate API key').click();
+    });
+    await act(async () => {
+      findButton('Confirm rotate').click();
+    });
+    assert.equal(capturedRotateBody?.expectedVersion, 3);
+
+    await act(async () => {
+      deferredRotate.resolve(
+        new Response(
+          JSON.stringify({
+            project: { ...projectV1, apiKeyLast4: '2222', apiKeyVersion: 4 },
+            apiKey: 'ag_live_onetime_rotated_secret'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      await flushMicrotasks();
+    });
+
+    assert.equal(view.container.textContent?.includes('ag_live_onetime_rotated_secret'), true);
+    assert.equal(updatedProjects.length, 1);
+    assert.equal((updatedProjects[0] as any).apiKey, undefined);
+
+    // Revoking clears the displayed one-time key
+    await act(async () => {
+      findButton('Revoke API key').click();
+    });
+    await act(async () => {
+      findButton('Confirm revoke').click();
+      await flushMicrotasks();
+    });
+    assert.equal(view.container.textContent?.includes('ag_live_onetime_rotated_secret'), false);
+    assert.equal(updatedProjects[1]?.apiKeyStatus, 'revoked');
+
+    // Session change ignores late rotate response
+    const staleRotate = createDeferred<Response>();
+    fetchHandler = async () => staleRotate.promise;
+    await act(async () => {
+      findButton('Rotate API key').click();
+    });
+    await act(async () => {
+      findButton('Confirm rotate').click();
+    });
+
+    await view.rerender(
+      React.createElement(ToastProvider, null,
+        React.createElement(ProjectSettings, {
+          activeProject: projectV1,
+          token: 'tok_b',
+          onProjectUpdated: (p) => updatedProjects.push(p)
+        })
+      )
+    );
+
+    await act(async () => {
+      staleRotate.resolve(
+        new Response(
+          JSON.stringify({
+            project: { ...projectV1, apiKeyVersion: 6 },
+            apiKey: 'ag_live_stale_session_a_secret'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      await flushMicrotasks();
+    });
+
+    assert.equal(view.container.textContent?.includes('ag_live_stale_session_a_secret'), false);
+    assert.equal(updatedProjects.length, 2, 'Stale rotate callback must not fire after session change');
+    await view.unmount();
   });
 
   console.log(`\n==================================================`);

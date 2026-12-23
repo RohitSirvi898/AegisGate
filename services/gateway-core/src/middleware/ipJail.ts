@@ -5,11 +5,28 @@ import type { NextFunction, Request, Response } from 'express';
 import { redisClient } from '../config/redis.js';
 import { sendGatewayError } from '../utils/errors.js';
 import { cleanIpString, getClientIp, normalizeClientIp, truncateIpv6To64 } from '../utils/ip.js';
-import { isAdminPath, isAnalyticsPath } from '../utils/routes.js';
+import { isAdminPath } from '../utils/routes.js';
 
-const ABUSE_THRESHOLD = Number(process.env.ABUSE_THRESHOLD) || 3;
-const ABUSE_WINDOW_SECONDS = Number(process.env.ABUSE_WINDOW_SECONDS) || 60;
-const JAIL_TTL_SECONDS = Number(process.env.JAIL_TTL_SECONDS) || 600;
+function parseBoundedPositiveIntEnv(name: string, fallback: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`FATAL: Environment variable ${name} must be a positive integer.`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > max) {
+    throw new Error(`FATAL: Environment variable ${name} must be between 1 and ${max}.`);
+  }
+  return parsed;
+}
+
+const ABUSE_THRESHOLD = parseBoundedPositiveIntEnv('ABUSE_THRESHOLD', 3, 1000);
+const ABUSE_WINDOW_SECONDS = parseBoundedPositiveIntEnv('ABUSE_WINDOW_SECONDS', 60, 86400);
+const JAIL_TTL_SECONDS = parseBoundedPositiveIntEnv('JAIL_TTL_SECONDS', 600, 604800);
+
+export const MAX_JAIL_SCAN_KEYS = 500;
+export const MAX_JAIL_SCAN_ITERATIONS = 50;
 
 export type JailIpValidationResult =
   | { valid: true; normalized: string }
@@ -105,11 +122,15 @@ export async function recordAbuseEvent(
   }
 }
 
+export async function isIpJailedStrict(clientIp: string): Promise<boolean> {
+  const cleanIp = normalizeClientIp(clientIp);
+  const exists = await redisClient.exists(`jail:${cleanIp}`);
+  return exists === 1;
+}
+
 export async function isIpJailed(clientIp: string): Promise<boolean> {
   try {
-    const cleanIp = normalizeClientIp(clientIp);
-    const exists = await redisClient.exists(`jail:${cleanIp}`);
-    return exists === 1;
+    return await isIpJailedStrict(clientIp);
   } catch (err: any) {
     console.error(`[IP Jail Check Error for ${clientIp}]:`, err?.message || err);
     return false;
@@ -117,7 +138,7 @@ export async function isIpJailed(clientIp: string): Promise<boolean> {
 }
 
 /**
- * Strict unban used by operator admin endpoints: propagates Redis errors instead of reporting false success.
+ * Strict atomic unban used by operator admin endpoints: propagates Redis errors instead of reporting false success.
  * Returns true ONLY when an active jail key existed and was removed (abuse-only keys do not count as jailed).
  */
 export async function unbanIpStrict(clientIp: string): Promise<boolean> {
@@ -125,12 +146,11 @@ export async function unbanIpStrict(clientIp: string): Promise<boolean> {
   if (!validation.valid) {
     throw new Error(validation.reason);
   }
-  const jailDeleted = await redisClient.del(`jail:${validation.normalized}`);
-  if (jailDeleted > 0) {
-    await redisClient.del(`abuse:${validation.normalized}`);
-    return true;
-  }
-  return false;
+  const deleted = await redisClient.unbanJailAtomic(
+    `jail:${validation.normalized}`,
+    `abuse:${validation.normalized}`
+  );
+  return Number(deleted) > 0;
 }
 
 export async function unbanIp(clientIp: string): Promise<boolean> {
@@ -142,23 +162,61 @@ export async function unbanIp(clientIp: string): Promise<boolean> {
   }
 }
 
+export interface JailedIpsPage {
+  items: Array<{ ip: string; ttl: number }>;
+  truncated: boolean;
+}
+
 /**
- * Strict jail listing used by operator admin endpoints: propagates Redis errors instead of returning empty arrays.
+ * Bounded SCAN-based jail listing used by operator admin endpoints.
+ * Propagates Redis errors instead of returning empty arrays.
  */
-export async function getJailedIpsStrict(): Promise<Array<{ ip: string; ttl: number }>> {
-  const keys = await redisClient.keys('jail:*');
-  const jailedList: Array<{ ip: string; ttl: number }> = [];
-  for (const key of keys) {
+export async function getJailedIpsStrict(): Promise<JailedIpsPage> {
+  const seen = new Set<string>();
+  let cursor = '0';
+  let iterations = 0;
+  let truncated = false;
+
+  do {
+    iterations += 1;
+    const [nextCursor, batch] = await redisClient.scan(
+      cursor,
+      'MATCH',
+      'jail:*',
+      'COUNT',
+      '100'
+    );
+    cursor = nextCursor;
+
+    for (const key of batch) {
+      if (seen.size >= MAX_JAIL_SCAN_KEYS) {
+        truncated = true;
+        break;
+      }
+      seen.add(key);
+    }
+
+    if (truncated) break;
+    if (cursor !== '0' && iterations >= MAX_JAIL_SCAN_ITERATIONS) {
+      truncated = true;
+      break;
+    }
+  } while (cursor !== '0');
+
+  const items: Array<{ ip: string; ttl: number }> = [];
+  for (const key of seen) {
     const ip = key.replace(/^jail:/, '');
     const ttl = await redisClient.ttl(key);
-    jailedList.push({ ip, ttl: ttl > 0 ? ttl : 0 });
+    items.push({ ip, ttl: ttl > 0 ? ttl : 0 });
   }
-  return jailedList;
+
+  return { items, truncated };
 }
 
 export async function getJailedIps(): Promise<Array<{ ip: string; ttl: number }>> {
   try {
-    return await getJailedIpsStrict();
+    const { items } = await getJailedIpsStrict();
+    return items;
   } catch (err: any) {
     console.error('[Get Jailed IPs Error]:', err?.message || err);
     return [];
@@ -167,7 +225,9 @@ export async function getJailedIps(): Promise<Array<{ ip: string; ttl: number }>
 
 export const ipJailMiddleware = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const targetPath = req.path || req.originalUrl || '';
-  if (isAdminPath(targetPath) || isAnalyticsPath(targetPath)) {
+  // R18: Exempt only operator admin recovery routes (protected by requireAuth + requireOperator).
+  // POST /api/v1/analytics/telemetry and all data-plane routes enforce IP jail.
+  if (isAdminPath(targetPath)) {
     return next();
   }
 
@@ -175,7 +235,7 @@ export const ipJailMiddleware = async (req: Request, res: Response, next: NextFu
     const clientIp = (req as any).clientIp || getClientIp(req);
     (req as any).clientIp = clientIp;
 
-    const banned = await isIpJailed(clientIp);
+    const banned = await isIpJailedStrict(clientIp);
     if (banned) {
       sendGatewayError(res, 403, 'ip_jailed', req);
       return;

@@ -213,6 +213,48 @@ All gateway-generated rejections return uniform JSON and set the `X-Request-Id` 
 
 ---
 
+## 🔐 API-Key Lifecycle, Quotas & Ingress Limits (Phase 3)
+
+### API Response Contracts
+* `POST /api/v1/projects` returns `201` with `Cache-Control: no-store` and `{ project, apiKey }`. The plaintext `apiKey` is shown **once** and is never stored or returned again.
+* `GET /api/v1/projects` and `PUT /api/v1/projects/:id` return public project DTOs containing only masked metadata (`apiKeyPrefix`, `apiKeyLast4`, `apiKeyStatus`, `apiKeyVersion`, lifecycle timestamps) — never raw keys or hashes.
+* `POST /api/v1/projects/:id/rotate-key` (optional `{ expectedVersion }`) performs a version-aware atomic CAS rotation, returns `200` (`Cache-Control: no-store`) with `{ project, apiKey }`, or `409 conflict` on stale version.
+* `POST /api/v1/projects/:id/revoke-key` (optional `{ expectedVersion }`) performs a version-aware atomic revocation, is idempotent on already-revoked projects (when `expectedVersion` matches or is omitted), and returns `409 conflict` on version mismatch.
+
+### Credential Storage & MongoDB-Authoritative Resolution
+* New keys use 32 random bytes (`ag_live_` + 64 lowercase hex). Migrated legacy 24-byte keys (`ag_live_` + 48 lowercase hex) remain accepted.
+* Only SHA-256 digests (`apiKeyHash`, `select: false`) are stored in MongoDB, protected by the unique partial index `uniq_active_apiKeyHash`.
+* Both the data-plane proxy and `POST /api/v1/analytics/telemetry` resolve keys directly against MongoDB via `resolveProjectMiddleware` with **no positive Redis auth cache** (trade-off: slightly higher DB read rate in exchange for immediate revocation/rotation consistency). Unknown key digests are negatively cached in-process only (`4096` entries, `5s` TTL).
+
+### Explicit API-Key Migration Procedure (`scripts/migrate-api-keys.mjs`)
+1. Schedule a maintenance window, **stop all existing application writers** (gateway and any other process writing to the `projects` collection), and back up MongoDB (`mongodump`).
+2. Run a read-only preflight dry-run:
+   ```bash
+   MONGO_URI="<URI>" node scripts/migrate-api-keys.mjs
+   ```
+3. Run the migration explicitly with `--apply` (add `--fail-on-conflict` to abort before writes if duplicate legacy keys exist; otherwise ALL conflicting documents are marked `disabled` without picking a winner):
+   ```bash
+   MONGO_URI="<URI>" node scripts/migrate-api-keys.mjs --apply
+   ```
+   The script handles the original non-sparse unique `{ apiKey: 1 }` index safely in four resumable idempotent phases: (A) write hashed/status metadata while retaining `apiKey`, (B) create `uniq_active_apiKeyHash`, (C) drop legacy `{ apiKey: 1 }` index(es), (D) `$unset` plaintext `apiKey`.
+4. Verify indexes (`uniq_active_apiKeyHash` present, legacy `apiKey_1` absent) and confirm zero documents still contain `apiKey`.
+5. Delete any legacy plaintext `project:*` keys from Redis if present, and monitor rollback backup until post-migration checks pass.
+
+### Fixed-Window Quotas & Redis Outage Policy
+* Aligned 60-second Redis Lua fixed-window quotas (`Retry-After` reflects the remaining aligned window):
+  * Pre-auth data plane: `PREAUTH_DATA_RATE_LIMIT` (default `120`/min per IP)
+  * Verified data plane: `DATA_PLANE_RATE_LIMIT` (default `20`/min per `projectId + clientIp`)
+  * Control auth (`/api/v1/auth/*`): `CONTROL_AUTH_RATE_LIMIT` (default `30`/min per IP)
+  * Telemetry ingest pre-auth: `TELEMETRY_INGEST_RATE_LIMIT` (default `120`/min per IP)
+  * Telemetry ingest verified tenant: `TELEMETRY_TENANT_RATE_LIMIT` (default `60`/min per `projectId + clientIp`)
+  * Control plane: `CONTROL_PLANE_RATE_LIMIT` (default `120`/min per IP)
+* On Redis outage: **auth and telemetry ingest fail closed (`503`)**. Data/control routes use a bounded per-process local fixed-window fallback (`MAX_LOCAL_FALLBACK_ENTRIES=10000`, `X-Aegis-Limiter-Degraded: true`) that never evicts unexpired counters.
+
+### Body Size & Encoding Restrictions
+* Exact ingress cap of **102,400 bytes (100 KiB)** across all methods and content types, with `413 payload_too_large` for oversize payloads, `415 unsupported_media_type` for non-identity `Content-Encoding`, and `400 bad_request` for malformed/conflicting `Content-Length` + `Transfer-Encoding` or control-plane JSON primitives. Accepted bodies are preserved byte-for-byte via `rawBodyBuffer`.
+
+---
+
 ## 🧪 Automated Test Suite & Verification
 
 Validate all architectural requirements and failure behaviors locally:

@@ -2,8 +2,9 @@ import { Router, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 
 import { publishThreatLog } from '../config/queue.js';
-import { redisClient } from '../config/redis.js';
+import { telemetryTenantRateLimiter } from '../middleware/rateLimiter.js';
 import { requireAuth, type AuthRequest } from '../middleware/requireAuth.js';
+import { resolveProjectMiddleware } from '../middleware/resolveProject.js';
 import { DeadLetterModel } from '../models/deadLetter.js';
 import { ProjectModel } from '../models/project.js';
 import { ThreatLogModel } from '../models/threatLog.js';
@@ -83,72 +84,156 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
   }
 });
 
-analyticsRouter.post('/telemetry', async (req: Request, res: Response) => {
-  try {
-    const apiKeyHeader = (req.headers['x-aegis-api-key'] || req.headers['x-api-key']) as string | undefined;
-    if (!apiKeyHeader || typeof apiKeyHeader !== 'string') {
-      return res.status(401).json({
-        error: 'Unauthorized',
-        message: 'Missing Aegis API Key header.'
-      });
-    }
+const MAX_TELEMETRY_ENDPOINT_LEN = 512;
+const MAX_TELEMETRY_METHOD_LEN = 16;
+const MAX_TELEMETRY_CLIENT_IP_LEN = 64;
+const MAX_TELEMETRY_TIMESTAMP_LEN = 64;
+const MAX_TELEMETRY_RAW_BODY_LEN = 65_536;
 
-    let projectId: string | null = null;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+analyticsRouter.post(
+  '/telemetry',
+  resolveProjectMiddleware,
+  telemetryTenantRateLimiter,
+  async (req: Request, res: Response) => {
     try {
-      const cached = await redisClient.get(`project:${apiKeyHeader}`);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        projectId = parsed.projectId || null;
-      }
-    } catch (err: any) {
-      console.error('[Telemetry Redis Cache Miss Error]:', err.message);
-    }
-
-    if (!projectId) {
-      const project = await ProjectModel.findOne({ apiKey: apiKeyHeader });
-      if (!project) {
+      const projectId = String((req as any).projectId || '');
+      if (!projectId) {
         return res.status(401).json({
           error: 'Unauthorized',
-          message: 'Invalid or revoked Aegis API Key.'
+          message: 'Verified project identity is required.'
         });
       }
-      projectId = String(project._id);
-      const cachePayload = JSON.stringify({
-        targetUrl: project.targetUrl || '',
-        dryRun: project.dryRun ?? true,
-        enableLLMAudit: project.enableLLMAudit ?? true,
-        slackWebhookUrl: project.slackWebhookUrl || '',
-        discordWebhookUrl: project.discordWebhookUrl || '',
+
+      if (!isPlainObject(req.body)) {
+        return res.status(400).json({
+          error: 'Bad Request',
+          message: 'Telemetry payload must be a JSON object.'
+        });
+      }
+
+      const { endpoint, method, timestamp, clientIp: reportedClientIp, rawBody } = req.body;
+
+      let normalizedEndpoint = '';
+      if (endpoint !== undefined) {
+        if (typeof endpoint !== 'string' || endpoint.length > MAX_TELEMETRY_ENDPOINT_LEN) {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: `Telemetry endpoint must be a string up to ${MAX_TELEMETRY_ENDPOINT_LEN} characters.`
+          });
+        }
+        normalizedEndpoint = endpoint;
+      }
+
+      let normalizedMethod = 'POST';
+      if (method !== undefined) {
+        if (
+          typeof method !== 'string' ||
+          method.length === 0 ||
+          method.length > MAX_TELEMETRY_METHOD_LEN ||
+          !/^[A-Za-z]+$/.test(method)
+        ) {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: 'Telemetry method must be a valid HTTP verb string.'
+          });
+        }
+        normalizedMethod = method.toUpperCase();
+      }
+
+      let normalizedTimestamp = new Date().toISOString();
+      if (timestamp !== undefined) {
+        if (
+          typeof timestamp !== 'string' ||
+          timestamp.length > MAX_TELEMETRY_TIMESTAMP_LEN ||
+          Number.isNaN(Date.parse(timestamp))
+        ) {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: 'Telemetry timestamp must be a valid ISO-8601 date string.'
+          });
+        }
+        normalizedTimestamp = timestamp;
+      }
+
+      if (reportedClientIp !== undefined) {
+        if (typeof reportedClientIp !== 'string' || reportedClientIp.length > MAX_TELEMETRY_CLIENT_IP_LEN) {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: `Telemetry clientIp must be a string up to ${MAX_TELEMETRY_CLIENT_IP_LEN} characters.`
+          });
+        }
+      }
+
+      let normalizedRawBody = '{}';
+      if (rawBody !== undefined) {
+        if (typeof rawBody === 'string') {
+          if (rawBody.length > MAX_TELEMETRY_RAW_BODY_LEN) {
+            return res.status(400).json({
+              error: 'Bad Request',
+              message: `Telemetry rawBody must not exceed ${MAX_TELEMETRY_RAW_BODY_LEN} characters.`
+            });
+          }
+          normalizedRawBody = rawBody;
+        } else if (isPlainObject(rawBody) || Array.isArray(rawBody)) {
+          try {
+            const serialized = JSON.stringify(rawBody);
+            if (serialized.length > MAX_TELEMETRY_RAW_BODY_LEN) {
+              return res.status(400).json({
+                error: 'Bad Request',
+                message: `Telemetry rawBody must not exceed ${MAX_TELEMETRY_RAW_BODY_LEN} characters.`
+              });
+            }
+            normalizedRawBody = serialized;
+          } catch {
+            return res.status(400).json({
+              error: 'Bad Request',
+              message: 'Telemetry rawBody must be JSON-serializable.'
+            });
+          }
+        } else {
+          return res.status(400).json({
+            error: 'Bad Request',
+            message: 'Telemetry rawBody must be a string, object, or array.'
+          });
+        }
+      }
+
+      // Derive clientIp from verified gateway connection metadata; treat caller-supplied value
+      // strictly as untrusted reported metadata.
+      const verifiedClientIp = (req as any).clientIp || req.ip || req.socket.remoteAddress || 'unknown-client';
+
+      const telemetryPayload = {
         projectId,
-        projectName: project.projectName
+        clientIp: verifiedClientIp,
+        ...(typeof reportedClientIp === 'string' && reportedClientIp.trim() !== ''
+          ? { reportedClientIp: reportedClientIp.trim() }
+          : {}),
+        endpoint: normalizedEndpoint,
+        method: normalizedMethod,
+        timestamp: normalizedTimestamp,
+        rawBody: normalizedRawBody
+      };
+
+      await publishThreatLog(telemetryPayload);
+
+      return res.status(202).json({
+        success: true,
+        message: 'Telemetry packet queued for asynchronous auditing.',
+        projectId
       });
-      await redisClient.setex(`project:${apiKeyHeader}`, 300, cachePayload).catch(() => {});
+    } catch (error: any) {
+      console.error('❌ Failed to ingest analytics telemetry:', error?.name || 'Error');
+      return res.status(500).json({
+        error: 'Internal Server Error',
+        message: 'Failed to ingest telemetry payload.'
+      });
     }
-
-    const telemetryPayload = {
-      projectId,
-      clientIp: req.body.clientIp || req.ip || req.socket.remoteAddress || 'unknown-client',
-      endpoint: req.body.endpoint || '',
-      method: req.body.method || 'POST',
-      timestamp: req.body.timestamp || new Date().toISOString(),
-      rawBody: typeof req.body.rawBody === 'string' ? req.body.rawBody : JSON.stringify(req.body.rawBody || {})
-    };
-
-    await publishThreatLog(telemetryPayload);
-
-    return res.status(202).json({
-      success: true,
-      message: 'Telemetry packet queued for asynchronous auditing.',
-      projectId
-    });
-  } catch (error: any) {
-    console.error('❌ Failed to ingest analytics telemetry:', error.message);
-    return res.status(500).json({
-      error: 'Internal Server Error',
-      message: 'Failed to ingest telemetry payload.'
-    });
   }
-});
+);
 
 async function verifyOwnedProject(req: AuthRequest, res: Response): Promise<{ projectId: string } | null> {
   const rawProjectId = req.headers['x-project-id'];

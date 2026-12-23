@@ -1,14 +1,20 @@
-import crypto from 'node:crypto';
-
 import { Router, type Response } from 'express';
 import mongoose from 'mongoose';
 
-import { redisClient } from '../config/redis.js';
 import { requireAuth, type AuthRequest } from '../middleware/requireAuth.js';
-import { ProjectModel } from '../models/project.js';
+import { ProjectModel, toPublicProjectDto } from '../models/project.js';
+import {
+  generateApiKey,
+  negativeKeyCache
+} from '../utils/apiKeys.js';
 import { validateTargetUrlWithDns, validateWebhookUrl } from '../utils/ssrf.js';
 
 const projectsRouter = Router();
+
+function setNoStore(res: Response): void {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+}
 
 projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -57,12 +63,18 @@ projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) =>
       });
     }
 
-    const apiKey = `ag_live_${crypto.randomBytes(24).toString('hex')}`;
+    const generated = generateApiKey();
+    const now = new Date();
 
     const newProject = new ProjectModel({
       projectName: nameInput.trim(),
       developerId: new mongoose.Types.ObjectId(String(req.user!.userId)),
-      apiKey,
+      apiKeyHash: generated.keyHash,
+      apiKeyPrefix: generated.keyPrefix,
+      apiKeyLast4: generated.keyLast4,
+      apiKeyStatus: 'active',
+      apiKeyVersion: 1,
+      apiKeyCreatedAt: now,
       targetUrl: validatedTargetUrl,
       dryRun: typeof dryRun === 'boolean' ? dryRun : true,
       enableLLMAudit: typeof enableLLMAudit === 'boolean' ? enableLLMAudit : true,
@@ -71,8 +83,13 @@ projectsRouter.post('/', requireAuth, async (req: AuthRequest, res: Response) =>
     });
 
     await newProject.save();
+    negativeKeyCache.delete(generated.keyHash);
 
-    return res.status(201).json(newProject);
+    setNoStore(res);
+    return res.status(201).json({
+      project: toPublicProjectDto(newProject),
+      apiKey: generated.rawKey
+    });
   } catch (error: any) {
     console.error('❌ Failed to provision project:', error.message);
     return res.status(500).json({
@@ -87,6 +104,16 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
     const { id } = req.params;
     if (!id || typeof id !== 'string' || !mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: 'Bad Request', message: 'Invalid project ID format.' });
+    }
+
+    // Check ownership BEFORE DNS/target validation to avoid side channels or unauthorized probes.
+    const project = await ProjectModel.findOne({
+      _id: id,
+      developerId: new mongoose.Types.ObjectId(String(req.user!.userId))
+    });
+
+    if (!project) {
+      return res.status(404).json({ error: 'Not Found', message: 'Project not found or access denied.' });
     }
 
     const { targetUrl, dryRun, enableLLMAudit, slackWebhookUrl, discordWebhookUrl } = req.body ?? {};
@@ -127,15 +154,6 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
       nextDiscordWebhook = discordCheck.normalized;
     }
 
-    const project = await ProjectModel.findOne({
-      _id: id,
-      developerId: new mongoose.Types.ObjectId(String(req.user!.userId))
-    });
-
-    if (!project) {
-      return res.status(404).json({ error: 'Not Found', message: 'Project not found or access denied.' });
-    }
-
     if (typeof nameInput === 'string' && nameInput.trim() !== '') {
       project.projectName = nameInput.trim();
     }
@@ -155,18 +173,160 @@ projectsRouter.put('/:id', requireAuth, async (req: AuthRequest, res: Response) 
       project.discordWebhookUrl = nextDiscordWebhook;
     }
 
+    // Credential fields (apiKey, apiKeyHash, apiKeyStatus, apiKeyVersion, etc.) are intentionally ignored here.
     await project.save();
 
-    try {
-      await redisClient.del(`project:${project.apiKey}`);
-    } catch (redisErr: any) {
-      console.error('[Redis Cache Invalidation Error]:', redisErr.message);
-    }
-
-    return res.status(200).json(project);
+    return res.status(200).json(toPublicProjectDto(project));
   } catch (error: any) {
     console.error('❌ Failed to update project:', error.message);
     return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to update project settings.' });
+  }
+});
+
+projectsRouter.post('/:id/rotate-key', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!id || typeof id !== 'string' || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: 'Bad Request', message: 'Invalid project ID format.' });
+    }
+
+    const rawExpectedVersion = req.body?.expectedVersion;
+    let expectedVersion: number | undefined;
+    if (rawExpectedVersion !== undefined) {
+      if (typeof rawExpectedVersion !== 'number' || !Number.isInteger(rawExpectedVersion) || rawExpectedVersion < 1) {
+        return res.status(400).json({ error: 'Bad Request', message: 'expectedVersion must be a positive integer.' });
+      }
+      expectedVersion = rawExpectedVersion;
+    }
+
+    const developerId = new mongoose.Types.ObjectId(String(req.user!.userId));
+    const existing = await ProjectModel.findOne({ _id: id, developerId }).select('apiKeyVersion').lean();
+    if (!existing) {
+      return res.status(404).json({ error: 'Not Found', message: 'Project not found or access denied.' });
+    }
+
+    const currentVersion = typeof existing.apiKeyVersion === 'number' ? existing.apiKeyVersion : 1;
+    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+      return res.status(409).json({
+        error: 'conflict',
+        message: 'API key version conflict. Reload the project and retry.'
+      });
+    }
+
+    const generated = generateApiKey();
+    const now = new Date();
+
+    const updated = await ProjectModel.findOneAndUpdate(
+      { _id: id, developerId, apiKeyVersion: currentVersion },
+      {
+        $set: {
+          apiKeyHash: generated.keyHash,
+          apiKeyPrefix: generated.keyPrefix,
+          apiKeyLast4: generated.keyLast4,
+          apiKeyStatus: 'active',
+          apiKeyRotatedAt: now,
+          apiKeyRevokedAt: null
+        },
+        $inc: { apiKeyVersion: 1 }
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(409).json({
+        error: 'conflict',
+        message: 'API key was concurrently modified. Please retry.'
+      });
+    }
+
+    negativeKeyCache.delete(generated.keyHash);
+
+    setNoStore(res);
+    return res.status(200).json({
+      project: toPublicProjectDto(updated),
+      apiKey: generated.rawKey
+    });
+  } catch (error: any) {
+    if (error?.code === 11000) {
+      return res.status(409).json({
+        error: 'conflict',
+        message: 'API key collision detected. Please retry.'
+      });
+    }
+    console.error('❌ Failed to rotate project API key:', error?.name || 'Error');
+    return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to rotate API key.' });
+  }
+});
+
+projectsRouter.post('/:id/revoke-key', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!id || typeof id !== 'string' || !mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: 'Bad Request', message: 'Invalid project ID format.' });
+    }
+
+    const rawExpectedVersion = req.body?.expectedVersion;
+    let expectedVersion: number | undefined;
+    if (rawExpectedVersion !== undefined) {
+      if (typeof rawExpectedVersion !== 'number' || !Number.isInteger(rawExpectedVersion) || rawExpectedVersion < 1) {
+        return res.status(400).json({ error: 'Bad Request', message: 'expectedVersion must be a positive integer.' });
+      }
+      expectedVersion = rawExpectedVersion;
+    }
+
+    const developerId = new mongoose.Types.ObjectId(String(req.user!.userId));
+    const existing = await ProjectModel.findOne({ _id: id, developerId });
+    if (!existing) {
+      return res.status(404).json({ error: 'Not Found', message: 'Project not found or access denied.' });
+    }
+
+    const currentVersion = typeof existing.apiKeyVersion === 'number' ? existing.apiKeyVersion : 1;
+    if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+      return res.status(409).json({
+        error: 'conflict',
+        message: 'API key version conflict. Reload the project and retry.'
+      });
+    }
+
+    if (existing.apiKeyStatus === 'revoked') {
+      setNoStore(res);
+      return res.status(200).json({ project: toPublicProjectDto(existing) });
+    }
+
+    const now = new Date();
+    const updated = await ProjectModel.findOneAndUpdate(
+      { _id: id, developerId, apiKeyVersion: currentVersion },
+      {
+        $set: {
+          apiKeyStatus: 'revoked',
+          apiKeyRevokedAt: now
+        },
+        $unset: {
+          apiKeyHash: ''
+        },
+        $inc: { apiKeyVersion: 1 }
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      // Check if a concurrent revoke succeeded idempotently (when caller did not pin expectedVersion).
+      const latest = await ProjectModel.findOne({ _id: id, developerId });
+      if (latest && latest.apiKeyStatus === 'revoked' && expectedVersion === undefined) {
+        setNoStore(res);
+        return res.status(200).json({ project: toPublicProjectDto(latest) });
+      }
+      return res.status(409).json({
+        error: 'conflict',
+        message: 'API key was concurrently modified. Please retry.'
+      });
+    }
+
+    setNoStore(res);
+    return res.status(200).json({ project: toPublicProjectDto(updated) });
+  } catch (error: any) {
+    console.error('❌ Failed to revoke project API key:', error?.name || 'Error');
+    return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to revoke API key.' });
   }
 });
 
@@ -174,7 +334,7 @@ projectsRouter.get('/', requireAuth, async (req: AuthRequest, res: Response) => 
   try {
     const userId = new mongoose.Types.ObjectId(String(req.user!.userId));
     const projects = await ProjectModel.find({ developerId: userId });
-    return res.status(200).json(projects);
+    return res.status(200).json(projects.map((p) => toPublicProjectDto(p)));
   } catch (error: any) {
     console.error('❌ Failed to fetch user projects:', error.message);
     return res.status(500).json({

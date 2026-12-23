@@ -5,6 +5,12 @@ export const CONTROL_PLANE_PREFIXES = [
   '/api/v1/admin'
 ] as const;
 
+export const RESERVED_NAMESPACE_PREFIXES = [
+  ...CONTROL_PLANE_PREFIXES,
+  '/api/v1/users',
+  '/api/v1/payments'
+] as const;
+
 export function stripQueryAndFragment(urlOrPath: string): string {
   const withoutHash = urlOrPath.split('#')[0] || '';
   return withoutHash.split('?')[0] || '';
@@ -26,6 +32,20 @@ export function sanitizeAuditPath(urlOrPath: string, maxLength = 128): string {
   return clean.slice(0, maxLength);
 }
 
+/**
+ * Detects ambiguous/encoded path tricks such as backslashes, null bytes,
+ * encoded slashes, or dot-segment traversal attempts targeting reserved namespaces.
+ */
+export function isAmbiguousPath(urlOrPath: string): boolean {
+  const rawPath = stripQueryAndFragment(urlOrPath || '');
+  if (!rawPath) return false;
+  if (rawPath.includes('\\') || rawPath.includes('\0')) return true;
+  if (/%2f|%5c|%00/i.test(rawPath)) return true;
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(rawPath)) return true;
+  if (/(?:^|\/)%2e%2e(?:\/|$)/i.test(rawPath)) return true;
+  return false;
+}
+
 export function matchesRoutePrefix(pathOrUrl: string, prefix: string): boolean {
   const normalizedPath = normalizeRoutePath(pathOrUrl);
   const normalizedPrefix = normalizeRoutePath(prefix);
@@ -34,6 +54,10 @@ export function matchesRoutePrefix(pathOrUrl: string, prefix: string): boolean {
 
 export function isControlPlanePath(pathOrUrl: string): boolean {
   return CONTROL_PLANE_PREFIXES.some((prefix) => matchesRoutePrefix(pathOrUrl, prefix));
+}
+
+export function isReservedNamespacePath(pathOrUrl: string): boolean {
+  return RESERVED_NAMESPACE_PREFIXES.some((prefix) => matchesRoutePrefix(pathOrUrl, prefix));
 }
 
 export function isAdminPath(pathOrUrl: string): boolean {
