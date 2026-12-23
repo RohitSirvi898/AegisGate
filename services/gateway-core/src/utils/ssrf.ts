@@ -580,6 +580,7 @@ export function createSsrfSafeHttpAgent(options?: http.AgentOptions): http.Agent
   return new http.Agent({
     keepAlive: true,
     maxSockets: 100,
+    maxTotalSockets: 256,
     maxFreeSockets: 20,
     timeout: 5000,
     lookup: ssrfSafeLookup,
@@ -591,6 +592,7 @@ export function createSsrfSafeHttpsAgent(options?: https.AgentOptions): https.Ag
   return new https.Agent({
     keepAlive: true,
     maxSockets: 100,
+    maxTotalSockets: 256,
     maxFreeSockets: 20,
     timeout: 5000,
     rejectUnauthorized: true,

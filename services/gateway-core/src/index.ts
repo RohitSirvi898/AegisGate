@@ -1,38 +1,25 @@
 import './config/env.js';
 
-import http, { ServerResponse } from 'node:http';
+import http from 'node:http';
 import https from 'node:https';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 
-const require = createRequire(import.meta.url);
-const httpProxyLib = require('http-proxy') as {
-  createProxyServer: (options: Record<string, unknown>) => {
-    web: (req: http.IncomingMessage, res: http.ServerResponse, options?: Record<string, unknown>) => void;
-    on: (event: string, listener: (...args: any[]) => void) => void;
-  };
-};
-
 import { getJwtConfig } from './config/env.js';
 import { initQueue } from './config/queue.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
-import {
-  createCircuitBreakerMiddleware,
-  handleProxyError,
-  UPSTREAM_TIMEOUT_MS
-} from './middleware/circuitBreaker.js';
+import { createCircuitBreakerMiddleware } from './middleware/circuitBreaker.js';
 import { ingressBodyMiddleware, ingressFramingCheckMiddleware } from './middleware/ingressBody.js';
 import { ipJailMiddleware } from './middleware/ipJail.js';
 import { rateLimiter, tenantRateLimiter } from './middleware/rateLimiter.js';
 import { resolveProjectMiddleware } from './middleware/resolveProject.js';
 import { createResponseCacheMiddleware } from './middleware/responseCache.js';
 import { securityFilter } from './middleware/securityFilter.js';
+import { forwardToUpstream } from './middleware/upstreamProxy.js';
 import { adminRouter } from './routes/admin.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { authRouter } from './routes/auth.js';
@@ -42,7 +29,12 @@ import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './util
 import { getClientIp, getClientIpFull } from './utils/ip.js';
 import { latencyTracker } from './utils/latencyTracker.js';
 import { isAmbiguousPath, isReservedNamespacePath, RESERVED_NAMESPACE_PREFIXES } from './utils/routes.js';
-import { ssrfHttpAgent, ssrfHttpsAgent, validateTargetUrl } from './utils/ssrf.js';
+import {
+  ssrfHttpAgent,
+  ssrfHttpsAgent,
+  validateTargetUrl,
+  type SafeLookupOptions
+} from './utils/ssrf.js';
 
 const PORT = process.env.PORT || 8080;
 
@@ -62,11 +54,12 @@ export function getAllowedCorsOrigins(): Set<string> {
 
 export interface CreateAppOptions {
   /**
-   * TEST-ONLY outbound agent overrides for isolated local fixture socket/TLS tests.
+   * TEST-ONLY outbound agent, DNS, and target-validation overrides for isolated local fixture tests.
    * Never populated from environment variables, requests, or persisted tenant settings.
    */
   testHttpAgent?: http.Agent;
   testHttpsAgent?: https.Agent;
+  testDnsOptions?: SafeLookupOptions;
   testValidateTarget?: (rawUrl: string) => { valid: boolean; reason?: string; canonicalUrl?: string; protocol?: string; hostname?: string; port?: number };
 }
 
@@ -91,9 +84,7 @@ const EXACT_STRIP_HEADERS = new Set<string>([
 ]);
 
 /**
- * R09: Sanitize outgoing request headers BEFORE invoking http-proxy
- * (do not rely on http-proxy's proxyReq event, which is not emitted for every request,
- * e.g., Expect: 100-continue or queued socket paths).
+ * R09: Sanitize outgoing request headers BEFORE invoking upstream forwarding.
  */
 function sanitizeOutboundProxyHeaders(req: Request, _res: Response, next: NextFunction): void {
   const connectionNominated = new Set<string>();
@@ -132,7 +123,6 @@ function sanitizeOutboundProxyHeaders(req: Request, _res: Response, next: NextFu
   req.headers['x-request-id'] = requestId;
   req.headers['x-shielded-by'] = 'AegisGate-Core';
 
-  // R19: Reconstruct exact Content-Length framing before invoking proxy middleware.
   const rawBuf: Buffer | undefined = (req as any).rawBodyBuffer;
   if (rawBuf && rawBuf.length > 0) {
     req.headers['content-length'] = String(rawBuf.length);
@@ -161,7 +151,6 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   });
 
   // R21: Apply the dashboard's strict credentialed CORS allowlist ONLY to control-plane/reserved routes.
-  // Data-plane proxy traffic preserves upstream CORS policy.
   const controlPlaneCors = cors({
     origin: (origin, callback) => {
       if (!origin) {
@@ -212,10 +201,7 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   app.use('/api/v1/users', usersRouter);
   app.use('/api/v1/admin', adminRouter);
 
-  // Legacy demo routes: strictly local stubs (never forward control-plane JWT, cookies,
-  // API keys, or identity headers to any external target).
-  // /api/v1/users permits authenticated operator & tenant.
-  // /api/v1/payments permits operator role only (tenants are denied with 403).
+  // Legacy demo routes: strictly local stubs.
   app.all(
     '/api/v1/payments',
     authenticateAndAuthorize(['operator']),
@@ -230,7 +216,7 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
     }
   );
 
-  // Reserve control-plane and demo namespaces so unmatched routes never fall through to the tenant proxy
+  // Reserve control-plane and demo namespaces so unmatched routes never fall through to the tenant proxy.
   app.use([...RESERVED_NAMESPACE_PREFIXES], (req: Request, res: Response): void => {
     const requestId = getOrSetRequestId(req, res);
     res.status(404).json({
@@ -257,54 +243,25 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
     next();
   };
 
-  // R24: Request-specific buffered stream replay via http-proxy `buffer` option.
-  // Never mutates shared proxy config and does not depend on the `proxyReq` event.
-  const createProtocolProxy = (agent: http.Agent | https.Agent, isHttps: boolean) => {
-    const proxy = httpProxyLib.createProxyServer({
-      agent,
-      changeOrigin: true,
-      secure: isHttps ? true : undefined,
-      xfwd: false,
-      followRedirects: false,
-      timeout: UPSTREAM_TIMEOUT_MS,
-      proxyTimeout: UPSTREAM_TIMEOUT_MS
-    });
-
-    proxy.on('error', (err: Error, req: Request, res: ServerResponse) => {
-      handleProxyError(err, req, res);
-    });
-
-    return (req: Request, res: Response, _next: NextFunction): void => {
-      const targetUrl = String((req as any).targetUrl || '');
-      const rawBuf: Buffer | undefined = (req as any).rawBodyBuffer;
-      const webOptions: Record<string, unknown> = { target: targetUrl };
-      if (rawBuf && rawBuf.length > 0) {
-        webOptions.buffer = Readable.from([rawBuf]);
-      } else if (rawBuf && rawBuf.length === 0) {
-        webOptions.buffer = Readable.from([]);
-      }
-      proxy.web(req, res, webOptions);
-    };
-  };
-
-  const httpProxy = createProtocolProxy(httpAgent, false);
-  const httpsProxy = createProtocolProxy(httpsAgent, true);
+  // Phase 4: Build DNS options for pre-hit cache validation (strictly public-only in production).
+  const cacheDnsOptions: SafeLookupOptions | undefined = appOptions?.testDnsOptions;
 
   app.use(
     '/',
     resolveProjectMiddleware,
+    // R30: Enforce downstream private, no-store on ALL authenticated data-plane responses (including local errors).
+    (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      next();
+    },
     tenantRateLimiter,
     validateResolvedTarget,
     securityFilter,
-    createResponseCacheMiddleware(),
+    createResponseCacheMiddleware({ dnsOptions: cacheDnsOptions }),
     createCircuitBreakerMiddleware(),
     sanitizeOutboundProxyHeaders,
-    (req: Request, res: Response, next: NextFunction) => {
-      const targetUrl = String((req as any).targetUrl || '');
-      if (targetUrl.startsWith('https://')) {
-        return httpsProxy(req, res, next);
-      }
-      return httpProxy(req, res, next);
+    (req: Request, res: Response) => {
+      forwardToUpstream(req, res, { httpAgent, httpsAgent });
     }
   );
 

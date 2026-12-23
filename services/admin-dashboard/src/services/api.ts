@@ -33,9 +33,16 @@ export const getAuthHeader = (): Record<string, string> => {
 
 export type ApiKeyStatus = 'active' | 'revoked' | 'disabled';
 
+export interface PublicCacheRoute {
+  path: string;
+  ttlSec: number;
+  allowedQueryParams: string[];
+}
+
 export interface Project {
   _id: string;
   projectName: string;
+  publicCacheRoutes?: PublicCacheRoute[];
   apiKeyPrefix?: string;
   apiKeyLast4?: string;
   apiKeyStatus?: ApiKeyStatus;

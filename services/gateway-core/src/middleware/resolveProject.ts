@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 
 import { ProjectModel } from '../models/project.js';
 import { extractSingleApiKey, formatMaskedKeyId, negativeKeyCache } from '../utils/apiKeys.js';
+import { parsePersistedCachePolicy, type PublicCacheRoute } from '../utils/cachePolicy.js';
 import { sendGatewayError } from '../utils/errors.js';
 
 const KEY_LOOKUP_TIMEOUT_MS = 2000;
@@ -32,7 +33,10 @@ export interface ResolvedProjectContext {
   projectId: string;
   projectName: string;
   apiKeyId: string;
+  apiKeyVersion: number;
   targetUrl: string;
+  publicCacheRoutes: PublicCacheRoute[];
+  cacheRevision: string;
   dryRun: boolean;
   enableLLMAudit: boolean;
   slackWebhookUrl: string;
@@ -67,7 +71,7 @@ export async function resolveProjectMiddleware(req: Request, res: Response, next
   activeLookups++;
   try {
     const query = ProjectModel.findOne({ apiKeyHash: keyHash, apiKeyStatus: 'active' })
-      .select('_id projectName targetUrl dryRun enableLLMAudit slackWebhookUrl discordWebhookUrl apiKeyPrefix apiKeyLast4 apiKeyStatus apiKeyVersion');
+      .select('_id projectName targetUrl publicCacheRoutes cacheRevision dryRun enableLLMAudit slackWebhookUrl discordWebhookUrl apiKeyPrefix apiKeyLast4 apiKeyStatus apiKeyVersion');
 
     const project = typeof (query as any).maxTimeMS === 'function'
       ? await (query as any).maxTimeMS(KEY_LOOKUP_TIMEOUT_MS).lean()
@@ -81,11 +85,17 @@ export async function resolveProjectMiddleware(req: Request, res: Response, next
 
     const projectId = String(project._id);
     const apiKeyId = formatMaskedKeyId(project.apiKeyPrefix, project.apiKeyLast4);
+    const apiKeyVersion = typeof project.apiKeyVersion === 'number' ? project.apiKeyVersion : 1;
+    const parsedPolicy = parsePersistedCachePolicy(project.publicCacheRoutes, project.cacheRevision);
+
     const context: ResolvedProjectContext = {
       projectId,
       projectName: String(project.projectName || ''),
       apiKeyId,
+      apiKeyVersion,
       targetUrl: String(project.targetUrl || ''),
+      publicCacheRoutes: parsedPolicy ? parsedPolicy.routes : [],
+      cacheRevision: parsedPolicy ? parsedPolicy.revision : '',
       dryRun: typeof project.dryRun === 'boolean' ? project.dryRun : true,
       enableLLMAudit: typeof project.enableLLMAudit === 'boolean' ? project.enableLLMAudit : true,
       slackWebhookUrl: String(project.slackWebhookUrl || ''),
@@ -95,7 +105,10 @@ export async function resolveProjectMiddleware(req: Request, res: Response, next
     (req as any).resolvedProject = context;
     (req as any).projectId = context.projectId;
     (req as any).apiKeyId = context.apiKeyId;
+    (req as any).apiKeyVersion = context.apiKeyVersion;
     (req as any).targetUrl = context.targetUrl;
+    (req as any).publicCacheRoutes = context.publicCacheRoutes;
+    (req as any).cacheRevision = context.cacheRevision;
     (req as any).dryRun = context.dryRun;
     (req as any).enableLLMAudit = context.enableLLMAudit;
     (req as any).slackWebhookUrl = context.slackWebhookUrl;

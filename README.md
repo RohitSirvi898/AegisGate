@@ -251,7 +251,23 @@ All gateway-generated rejections return uniform JSON and set the `X-Request-Id` 
 * On Redis outage: **auth and telemetry ingest fail closed (`503`)**. Data/control routes use a bounded per-process local fixed-window fallback (`MAX_LOCAL_FALLBACK_ENTRIES=10000`, `X-Aegis-Limiter-Degraded: true`) that never evicts unexpired counters.
 
 ### Body Size & Encoding Restrictions
-* Exact ingress cap of **102,400 bytes (100 KiB)** across all methods and content types, with `413 payload_too_large` for oversize payloads, `415 unsupported_media_type` for non-identity `Content-Encoding`, and `400 bad_request` for malformed/conflicting `Content-Length` + `Transfer-Encoding` or control-plane JSON primitives. Accepted bodies are preserved byte-for-byte via `rawBodyBuffer`.
+* Exact ingress cap of **102,400 bytes (100 KiB)** across all methods and content types, with `413 payload_too_large` for oversize payloads, `415 unsupported_media_type` for non-identity `Content-Encoding`, and `400 bad_request` for malformed/conflicting `Content-Length` + `Transfer-Encoding` or control-plane JSON objects only. Accepted bodies are preserved byte-for-byte via `rawBodyBuffer`.
+
+### Opt-In Public GET Response Cache & Upstream Resilience (Phase 4)
+* **Disabled by default** for all projects. Enable per project only via owner-authenticated `POST`/`PUT /api/v1/projects`:
+  ```json
+  {
+    "targetUrl": "https://api.example.com",
+    "publicCacheRoutes": [
+      { "path": "/v1/catalog", "ttlSec": 30, "allowedQueryParams": ["page", "lang"] }
+    ]
+  }
+  ```
+  "Public" means a genuinely non-personalized upstream representation — **never** unauthenticated gateway access. Every request still validates its API key in MongoDB before any cache read.
+* **Exact identity & safety**: Uses exact raw path and query bytes (no query sorting or path collapsing), internal opaque `cacheRevision` (rotated on target, policy, or key changes; `409 conflict` on concurrent cache-affecting `PUT`), `apiKeyVersion`, canonical target, allowed representation headers (`Accept`, `Accept-Language`, `Accept-Encoding`, `User-Agent`, `Sec-Fetch-*`), verified full IP, and scheme.
+* **Bounded single-Redis slots**: Stores entries in 128 fixed versioned slots (`cache:v4:slot:<0..127>`) in the existing Redis (max 256 KiB body, 8 KiB headers, 384 KiB encoded payload). Collisions lose efficiency only, never security state. Fails open on Redis errors.
+* **RFC 9111 & downstream boundary**: Only complete `200` responses with explicit `Cache-Control: public` and positive `max-age`/`s-maxage` (no `no-store`/`private`/`no-cache`/`Set-Cookie`/compression/unsupported `Vary`) are cached. All authenticated data-plane responses emit downstream `Cache-Control: private, no-store` (`X-Aegis-Cache: HIT|MISS|BYPASS`).
+* **Native upstream adapter & breaker/bulkhead**: Forwarding uses native `node:http`/`node:https` for synchronous `ClientRequest` cancellation before socket assignment, connect timeout (`UPSTREAM_CONNECT_TIMEOUT_MS`, default `2000ms`), and absolute response deadline (`UPSTREAM_TIMEOUT_MS`, default `5000ms`). Circuit breaker tracks generation-aware consecutive failures per canonical origin (`BREAKER_FAILURE_THRESHOLD=5`, `BREAKER_COOLDOWN_MS=30000`, `MAX_INFLIGHT_PER_UPSTREAM=100`, `MAX_INFLIGHT_GLOBAL=256`, `MAX_TRACKED_ORIGINS=1024`, `ORIGIN_IDLE_RETENTION_MS=600000`). Only one synthetic `GET /` probe runs during `HALF_OPEN`.
 
 ---
 

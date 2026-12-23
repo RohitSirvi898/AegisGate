@@ -15,9 +15,9 @@ import {
   resetAllCircuitBreakers
 } from '../middleware/circuitBreaker.js';
 import {
-  buildCacheKey,
   createResponseCacheMiddleware,
-  normalizePath
+  evaluateCacheRequestEligibility,
+  splitRawTarget
 } from '../middleware/responseCache.js';
 import { DEFAULT_STATUS_CODES, sendGatewayError } from '../utils/errors.js';
 import { getClientIp, isIpInCidr, normalizeClientIp, truncateIpv6To64 } from '../utils/ip.js';
@@ -223,65 +223,66 @@ assert.equal(breaker.probeInFlight, true);
 assert.equal(halfOpenCheck.allowed, false);
 assert.equal((halfOpenCheck as any).reason, 'upstream_unavailable');
 
-recordUpstreamSuccess(testOrigin);
+// Phase 4: stale generation success must NOT close breaker; current generation closes it.
+const staleGen = breaker.generation - 1;
+recordUpstreamSuccess(testOrigin, staleGen);
+assert.equal(breaker.state, 'HALF_OPEN', 'Stale generation success must not close breaker');
+recordUpstreamSuccess(testOrigin, breaker.generation);
 assert.equal(breaker.state, 'CLOSED');
 assert.equal(breaker.consecutiveFailures, 0);
 
 console.log('✅ Circuit breaker and Bulkhead tests passed!');
 
-// Test 5: Safe GET Response Caching
+// Test 5: Safe GET Response Caching (Phase 4 exact identity semantics)
 console.log('\n--- TEST 5: Safe GET Response Caching ---');
 
-const key1 = buildCacheKey('proj1', 'route1', '/api/v1/products', { b: '2', a: '1' }, ['a', 'b']);
-const key2 = buildCacheKey('proj1', 'route1', '/api/v1/products', { a: '1', b: '2' }, ['a', 'b']);
-assert.ok(key1 !== null);
-assert.equal(key1, key2, '?b=2&a=1 must generate identical cache key as ?a=1&b=2');
-assert.equal(key1, 'cache:proj1:route1:GET:/api/v1/products?a=1&b=2');
+assert.equal(splitRawTarget('/api/v1/../v1/products/./'), null, 'Dot segments must bypass cache');
+assert.equal(splitRawTarget('/api//v1///products'), null, 'Repeated slashes must bypass cache');
+assert.equal(splitRawTarget('/api/v1%2fproducts'), null, 'Encoded slashes must bypass cache (return null)');
 
-assert.equal(normalizePath('/api/v1/../v1/products/./'), '/api/v1/products');
-assert.equal(normalizePath('/api//v1///products'), '/api/v1/products');
-assert.equal(normalizePath('/api/v1%2fproducts'), null, 'Encoded slashes must bypass cache (return null)');
-
-const giantParam = 'x'.repeat(550);
-const oversizeKey = buildCacheKey('proj1', 'route1', '/path', { q: giantParam }, ['q']);
-assert.equal(oversizeKey, null, 'Keys longer than 512 bytes must return null');
-
-const cacheMw = createResponseCacheMiddleware(() => ({
-  enabled: true,
-  ttlSec: 60,
-  allowedQueryParams: ['page', 'limit']
-}));
-
-const authReq: any = {
+const basePolicyReq = (originalUrl: string, headers: Record<string, string> = {}) => ({
   method: 'GET',
-  path: '/api/v1/products',
-  headers: { authorization: 'Bearer token123' },
-  query: { page: '1' }
-};
+  originalUrl,
+  url: originalUrl,
+  headers,
+  rawHeaders: Object.entries(headers).flatMap(([k, v]) => [k, v]),
+  protocol: 'https',
+  clientIpFull: '203.0.113.10',
+  projectId: 'proj1',
+  apiKeyVersion: 1,
+  cacheRevision: 'a'.repeat(32),
+  targetUrl: 'https://api.example.com',
+  publicCacheRoutes: [{ path: '/api/v1/products', ttlSec: 30, allowedQueryParams: ['a', 'b', 'page', 'limit'] }]
+});
+
+const e1 = evaluateCacheRequestEligibility(basePolicyReq('/api/v1/products?b=2&a=1') as any);
+const e2 = evaluateCacheRequestEligibility(basePolicyReq('/api/v1/products?a=1&b=2') as any);
+assert.equal(e1.eligible, true);
+assert.equal(e2.eligible, true);
+if (e1.eligible && e2.eligible) {
+  assert.notEqual(e1.digest, e2.digest, 'Phase 4 preserves exact raw query order in identity');
+}
+
+const giantReq = basePolicyReq(`/api/v1/products?a=${'x'.repeat(550)}`);
+assert.equal(evaluateCacheRequestEligibility(giantReq as any).eligible, false, 'Identity > 512 bytes must bypass');
+
+const cacheMw = createResponseCacheMiddleware();
+
+const authReq: any = basePolicyReq('/api/v1/products?page=1', { authorization: 'Bearer token123' });
 const authRes = new MockServerResponse();
 let nextCalled = false;
 await cacheMw(authReq, authRes as any, () => { nextCalled = true; });
 assert.ok(nextCalled);
 assert.equal(authRes.headers['x-aegis-cache'], 'BYPASS', 'Requests with Authorization header must BYPASS cache');
 
-const cookieReq: any = {
-  method: 'GET',
-  path: '/api/v1/products',
-  headers: { cookie: 'session_id=abc' },
-  query: { page: '1' }
-};
+const cookieReq: any = basePolicyReq('/api/v1/products?page=1', { cookie: 'session_id=abc' });
 const cookieRes = new MockServerResponse();
 nextCalled = false;
 await cacheMw(cookieReq, cookieRes as any, () => { nextCalled = true; });
 assert.ok(nextCalled);
 assert.equal(cookieRes.headers['x-aegis-cache'], 'BYPASS', 'Requests with Cookie header must BYPASS cache');
 
-const unlistedReq: any = {
-  method: 'GET',
-  path: '/api/v1/products',
-  headers: {},
-  query: { page: '1', cacheBuster: 'random123' }
-};
+const unlistedReq: any = basePolicyReq('/api/v1/products?page=1&cacheBuster=random123');
 const unlistedRes = new MockServerResponse();
 nextCalled = false;
 await cacheMw(unlistedReq, unlistedRes as any, () => { nextCalled = true; });

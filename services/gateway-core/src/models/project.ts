@@ -1,5 +1,7 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
+import { copyPublicCacheRoutes, type PublicCacheRoute } from '../utils/cachePolicy.js';
+
 export type ApiKeyStatus = 'active' | 'revoked' | 'disabled';
 
 export interface IProject extends Document {
@@ -14,6 +16,8 @@ export interface IProject extends Document {
   apiKeyRotatedAt?: Date;
   apiKeyRevokedAt?: Date;
   targetUrl?: string;
+  publicCacheRoutes: PublicCacheRoute[];
+  cacheRevision: string;
   dryRun: boolean;
   enableLLMAudit: boolean;
   slackWebhookUrl?: string;
@@ -25,6 +29,7 @@ export interface PublicProjectDto {
   _id: string;
   projectName: string;
   targetUrl: string;
+  publicCacheRoutes: PublicCacheRoute[];
   dryRun: boolean;
   enableLLMAudit: boolean;
   slackWebhookUrl: string;
@@ -38,6 +43,15 @@ export interface PublicProjectDto {
   apiKeyRevokedAt?: string;
   createdAt?: string;
 }
+
+const PublicCacheRouteSchema = new Schema(
+  {
+    path: { type: String, required: true, maxlength: 256 },
+    ttlSec: { type: Number, required: true, min: 1, max: 60 },
+    allowedQueryParams: { type: [String], default: [] }
+  },
+  { _id: false }
+);
 
 const ProjectSchema = new Schema({
   projectName: { type: String, required: true, trim: true, maxlength: 120 },
@@ -57,6 +71,10 @@ const ProjectSchema = new Schema({
   apiKeyRotatedAt: { type: Date },
   apiKeyRevokedAt: { type: Date },
   targetUrl: { type: String, default: '' },
+  // Phase 4: Explicit owner-configured public GET response cache allowlist (default disabled).
+  publicCacheRoutes: { type: [PublicCacheRouteSchema], default: [] },
+  // Internal opaque revision rotated on target, cache-policy, or key changes; never client-writable.
+  cacheRevision: { type: String, default: '' },
   dryRun: { type: Boolean, default: true },
   enableLLMAudit: { type: Boolean, default: true },
   slackWebhookUrl: { type: String, default: '' },
@@ -82,6 +100,7 @@ export function toPublicProjectDto(doc: any): PublicProjectDto {
     _id: String(doc._id),
     projectName: String(doc.projectName || ''),
     targetUrl: String(doc.targetUrl || ''),
+    publicCacheRoutes: copyPublicCacheRoutes(doc.publicCacheRoutes),
     dryRun: typeof doc.dryRun === 'boolean' ? doc.dryRun : true,
     enableLLMAudit: typeof doc.enableLLMAudit === 'boolean' ? doc.enableLLMAudit : true,
     slackWebhookUrl: String(doc.slackWebhookUrl || ''),
