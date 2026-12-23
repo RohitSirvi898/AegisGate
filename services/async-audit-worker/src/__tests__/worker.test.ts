@@ -435,6 +435,28 @@ console.log('\n--- TEST 8: R36/R38/R39 Fingerprint, Quarantine Envelope & Defens
   assert.equal(cleanedWithEncKey.bodyPreview?.includes(b64Key), false, 'Base64 credential inside worker bodyPreview must be redacted');
   assert.equal(cleanedWithEncKey.bodyPreview?.includes('yes'), true);
 
+  // Malformed structured preview is omitted completely at worker boundary
+  const cleanedMalformed = sanitizeEventDefenseInDepth(
+    makeEvent({
+      bodyPreview: '{"password": "correct horse battery staple'
+    })
+  );
+  assert.ok(cleanedMalformed);
+  assert.equal(cleanedMalformed.bodyPreview, undefined, 'Malformed JSON preview must be omitted by worker sanitizer');
+
+  // Unstructured multi-word password & token assignments are fully redacted at worker boundary
+  const cleanedMultiWord = sanitizeEventDefenseInDepth(
+    makeEvent({
+      bodyPreview: 'password=correct horse battery staple; token: "alpha beta gamma"; ok=1'
+    })
+  );
+  assert.ok(cleanedMultiWord);
+  assert.equal(cleanedMultiWord.bodyPreview?.includes('horse'), false);
+  assert.equal(cleanedMultiWord.bodyPreview?.includes('staple'), false);
+  assert.equal(cleanedMultiWord.bodyPreview?.includes('beta'), false);
+  assert.equal(cleanedMultiWord.bodyPreview?.includes('gamma'), false);
+  assert.equal(cleanedMultiWord.bodyPreview?.includes('ok=1'), true);
+
   // Failed ACK in bridge dlq_invalid_json and dlq_envelope_too_large closes generation
   const memBridge = createMemoryPersistence();
   const badAckChan = new FakeChannel();

@@ -29,8 +29,15 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_SCRUB_DEPTH = 6;
 const MAX_SCRUB_KEYS = 32;
 
+// Quoted credential assignments (including multi-word values with spaces/escapes)
+const SENSITIVE_QUOTED_REGEX = new RegExp(
+  `(["']?(?:${SENSITIVE_KEYS.join('|')})["']?\\s*[:=]\\s*)(["'])(?:\\\\.|(?!\\2).)*\\2`,
+  'gi'
+);
+
+// Unquoted credential assignments (redacts full multi-word value up to delimiter/newline)
 const SENSITIVE_STRING_REGEX = new RegExp(
-  `(["']?(?:${SENSITIVE_KEYS.join('|')})["']?\\s*[:=]\\s*)(["']?)(?:[^\\s,"'\\}&]+)\\2`,
+  `(["']?(?:${SENSITIVE_KEYS.join('|')})["']?\\s*[:=]\\s*)([^,&;\\r\\n\\}]+)`,
   'gi'
 );
 
@@ -120,7 +127,8 @@ export function scrubString(input: string): string {
   result = result.replace(SSN_REGEX, '[REDACTED_SSN]');
   result = result.replace(CARD_REGEX, '[REDACTED_CARD]');
   result = result.replace(EMAIL_REGEX, '[REDACTED_EMAIL]');
-  result = result.replace(SENSITIVE_STRING_REGEX, '$1"[REDACTED]"');
+  result = result.replace(SENSITIVE_QUOTED_REGEX, '$1$2[REDACTED]$2');
+  result = result.replace(SENSITIVE_STRING_REGEX, '$1[REDACTED]');
   result = redactBase64Tokens(result);
   if (WEBHOOK_HOST_REGEX.test(result)) {
     result = result.replace(WEBHOOK_HOST_REGEX, '[REDACTED_WEBHOOK_URL]');
@@ -175,19 +183,21 @@ function sanitizeInternal(data: any, depth: number): any {
 
   if (typeof data === 'string') {
     const trimmed = data.trim();
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    if (
+      trimmed.startsWith('{') ||
+      trimmed.startsWith('[') ||
+      trimmed.endsWith('}') ||
+      trimmed.endsWith(']')
+    ) {
       let parsed: unknown;
-      let parsedOk = false;
       try {
         parsed = JSON.parse(data);
-        parsedOk = true;
       } catch {
-        // JSON parsing failure: fall through to free-text credential scrubbing
+        // Omit malformed structured previews when safe sanitization cannot be guaranteed.
+        throw new Error('Malformed structured payload omitted for privacy');
       }
-      if (parsedOk) {
-        const sanitized = sanitizeInternal(parsed, depth + 1);
-        return scrubString(JSON.stringify(sanitized));
-      }
+      const sanitized = sanitizeInternal(parsed, depth + 1);
+      return scrubString(JSON.stringify(sanitized));
     }
 
     const decoded = boundedDecode(data, 2);

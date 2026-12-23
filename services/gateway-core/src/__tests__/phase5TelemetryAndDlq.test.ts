@@ -398,7 +398,7 @@ await test('Final Verification: percent-encoded, Base64-encoded, malformed JSON 
   });
   assert.ok(ePct);
   assert.equal(ePct.path, '/[REDACTED_PATH]', 'Percent-encoded credential in path must be redacted');
-  assert.equal(ePct.bodyPreview?.includes(pctEncoded), false, 'Percent-encoded credential in malformed JSON must be redacted');
+  assert.equal(ePct.bodyPreview, undefined, 'Malformed JSON preview with percent-encoded credential must be omitted');
 
   const eB64 = buildCanonicalEventV2({
     kind: 'gateway_error',
@@ -417,11 +417,27 @@ await test('Final Verification: percent-encoded, Base64-encoded, malformed JSON 
     projectId: VALID_PROJECT,
     path: '/ok',
     statusCode: 500,
-    bodyPreview: `{malformed ${key64} ${b64Encoded}`
+    bodyPreview: `{malformed "password": "secret fragment ${key64} ${b64Encoded}`
   });
   assert.ok(eMalformed);
-  assert.equal(eMalformed.bodyPreview?.includes(key64), false, 'Credential in malformed JSON must be redacted');
-  assert.equal(eMalformed.bodyPreview?.includes(b64Encoded), false, 'Base64 credential in malformed JSON must be redacted');
+  assert.equal(eMalformed.bodyPreview, undefined, 'Malformed structured JSON preview must be omitted completely');
+
+  const eMultiWord = buildCanonicalEventV2({
+    kind: 'gateway_error',
+    projectId: VALID_PROJECT,
+    path: '/ok',
+    statusCode: 500,
+    bodyPreview: 'password=correct horse battery staple; token: "alpha beta gamma"; user=alice'
+  });
+  assert.ok(eMultiWord);
+  assert.equal(eMultiWord.bodyPreview?.includes('correct'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('horse'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('battery'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('staple'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('alpha'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('beta'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('gamma'), false);
+  assert.equal(eMultiWord.bodyPreview?.includes('user=alice'), true);
 
   // Best-effort in-flight item unresolved on shutdown is counted in dropped.shuttingDown
   const chan = new FakeConfirmChannel();
