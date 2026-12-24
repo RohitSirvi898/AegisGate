@@ -604,6 +604,27 @@ export class AuditWorkerRuntime {
     this.reconnectTimer.unref?.();
   }
 
+  private async cleanupBrokerResourcesBounded(
+    ops: Array<Promise<unknown> | undefined>,
+    timeoutMs = 1_000
+  ): Promise<void> {
+    const active = ops.filter((op): op is Promise<unknown> => op !== undefined);
+    if (active.length === 0) return;
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(active),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async closeGeneration(expectedGen: number, scheduleRetry: boolean): Promise<void> {
     if (expectedGen !== this.generation) return;
     const conn = this.conn;
@@ -622,16 +643,18 @@ export class AuditWorkerRuntime {
     this.batch = [];
     this.generation += 1;
 
-    await Promise.allSettled([
+    // Schedule reconnect BEFORE awaiting potentially stalled close() calls on a dead broker socket.
+    // A real broker stop/network drop can leave amqplib channel.close() unresolved indefinitely.
+    if (scheduleRetry && !this.stopping) {
+      this.scheduleReconnect();
+    }
+
+    await this.cleanupBrokerResourcesBounded([
       main?.close(),
       dlqConfirm?.close(),
       bridge?.close(),
       conn?.close()
     ]);
-
-    if (scheduleRetry && !this.stopping) {
-      this.scheduleReconnect();
-    }
   }
 
   public attachDlqReturnListener(chan: amqplib.ConfirmChannel, gen: number): void {
@@ -653,7 +676,20 @@ export class AuditWorkerRuntime {
     let main: amqplib.Channel | null = null;
     let dlqConfirm: amqplib.ConfirmChannel | null = null;
     let bridge: amqplib.Channel | null = null;
+    let mainTag: string | null = null;
+    let bridgeTag: string | null = null;
     let shouldReconnect = false;
+
+    const cleanupLocal = () => {
+      const ops: Array<Promise<unknown> | undefined> = [];
+      if (main && mainTag) ops.push(main.cancel(mainTag).catch(() => {}));
+      if (bridge && bridgeTag) ops.push(bridge.cancel(bridgeTag).catch(() => {}));
+      if (main) ops.push(main.close().catch(() => {}));
+      if (dlqConfirm) ops.push(dlqConfirm.close().catch(() => {}));
+      if (bridge) ops.push(bridge.close().catch(() => {}));
+      if (conn) ops.push(conn.close().catch(() => {}));
+      return this.cleanupBrokerResourcesBounded(ops);
+    };
 
     try {
       const onFatal = () => {
@@ -662,7 +698,7 @@ export class AuditWorkerRuntime {
 
       conn = await amqplib.connect(this.cfg.rabbitUrl);
       if (this.stopping || gen !== this.generation) {
-        await conn.close().catch(() => {});
+        await cleanupLocal();
         return false;
       }
       conn.on('error', onFatal);
@@ -670,7 +706,7 @@ export class AuditWorkerRuntime {
 
       dlqConfirm = await conn.createConfirmChannel();
       if (this.stopping || gen !== this.generation) {
-        await Promise.allSettled([dlqConfirm.close(), conn.close()]);
+        await cleanupLocal();
         return false;
       }
       dlqConfirm.on('error', onFatal);
@@ -679,7 +715,7 @@ export class AuditWorkerRuntime {
 
       main = await conn.createChannel();
       if (this.stopping || gen !== this.generation) {
-        await Promise.allSettled([main.close(), dlqConfirm.close(), conn.close()]);
+        await cleanupLocal();
         return false;
       }
       main.on('error', onFatal);
@@ -687,7 +723,7 @@ export class AuditWorkerRuntime {
 
       bridge = await conn.createChannel();
       if (this.stopping || gen !== this.generation) {
-        await Promise.allSettled([main.close(), dlqConfirm.close(), bridge.close(), conn.close()]);
+        await cleanupLocal();
         return false;
       }
       bridge.on('error', onFatal);
@@ -695,14 +731,14 @@ export class AuditWorkerRuntime {
 
       this.topology = await assertV2Topology(dlqConfirm, this.cfg.topologyOverrides);
       if (this.stopping || gen !== this.generation) {
-        await Promise.allSettled([main.close(), dlqConfirm.close(), bridge.close(), conn.close()]);
+        await cleanupLocal();
         return false;
       }
 
       await main.prefetch(this.cfg.prefetch);
       await bridge.prefetch(this.cfg.bridgePrefetch);
       if (this.stopping || gen !== this.generation) {
-        await Promise.allSettled([main.close(), dlqConfirm.close(), bridge.close(), conn.close()]);
+        await cleanupLocal();
         return false;
       }
 
@@ -723,9 +759,9 @@ export class AuditWorkerRuntime {
         },
         { noAck: false }
       );
+      mainTag = mainRes.consumerTag;
       if (this.stopping || gen !== this.generation) {
-        await main.cancel(mainRes.consumerTag).catch(() => {});
-        await Promise.allSettled([main.close(), dlqConfirm.close(), bridge.close(), conn.close()]);
+        await cleanupLocal();
         shouldReconnect = !this.stopping;
         return false;
       }
@@ -742,10 +778,9 @@ export class AuditWorkerRuntime {
         },
         { noAck: false }
       );
+      bridgeTag = bridgeRes.consumerTag;
       if (this.stopping || gen !== this.generation) {
-        await main.cancel(mainRes.consumerTag).catch(() => {});
-        await bridge.cancel(bridgeRes.consumerTag).catch(() => {});
-        await Promise.allSettled([main.close(), dlqConfirm.close(), bridge.close(), conn.close()]);
+        await cleanupLocal();
         shouldReconnect = !this.stopping;
         return false;
       }
@@ -753,8 +788,18 @@ export class AuditWorkerRuntime {
 
       return true;
     } catch {
-      await Promise.allSettled([main?.close(), dlqConfirm?.close(), bridge?.close(), conn?.close()]);
-      shouldReconnect = gen === this.generation && !this.stopping;
+      if (gen === this.generation) {
+        this.conn = null;
+        this.mainChan = null;
+        this.dlqConfirmChan = null;
+        this.bridgeChan = null;
+        this.mainConsumerTag = null;
+        this.bridgeConsumerTag = null;
+        this.activeDlqReturns.clear();
+        this.generation += 1;
+        shouldReconnect = !this.stopping;
+      }
+      await cleanupLocal();
       return false;
     } finally {
       this.connecting = false;

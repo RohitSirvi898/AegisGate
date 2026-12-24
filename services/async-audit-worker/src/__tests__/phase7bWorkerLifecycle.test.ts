@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import amqplib from 'amqplib';
 
 import { AuditWorkerRuntime } from '../worker.js';
 import type { CanonicalEventV2 } from '../utils/eventContract.js';
@@ -281,7 +282,90 @@ async function main() {
     console.log(`  ✅ 5. Closeout Task 2: stalled channel close does not block conn/bridge close (${elapsed}ms, ok=false)`);
   }
 
-  console.log('\n🎉 Phase 7B Worker Lifecycle Tests: 6 passed, 0 failed');
+  // 6. R60: stalled setup cleanup in connectBroker() MUST release connecting and reconnect with fresh resources
+  {
+    const origConnect = amqplib.connect;
+    let attempts = 0;
+    let stalledCloseCalls = 0;
+    let reconnectSucceeded = false;
+
+    const makeHealthyConn = () => {
+      const makeChan = (isConfirm = false) => ({
+        on: () => {},
+        off: () => {},
+        removeListener: () => {},
+        assertExchange: async () => ({}),
+        assertQueue: async (q: string) => ({ queue: q, messageCount: 0, consumerCount: 0 }),
+        bindQueue: async () => ({}),
+        prefetch: async () => ({}),
+        consume: async (_q: string, _cb: any) => ({ consumerTag: `ctag-${isConfirm ? 'c' : 'n'}-${attempts}` }),
+        cancel: async () => ({}),
+        close: async () => {}
+      });
+      return {
+        on: () => {},
+        off: () => {},
+        createConfirmChannel: async () => makeChan(true),
+        createChannel: async () => makeChan(false),
+        close: async () => {}
+      };
+    };
+
+    (amqplib as any).connect = async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          on: () => {},
+          off: () => {},
+          createConfirmChannel: async () => { throw new Error('confirm_channel_setup_failed'); },
+          close: () => {
+            stalledCloseCalls += 1;
+            return new Promise<void>(() => { /* never resolves */ });
+          }
+        };
+      }
+      reconnectSucceeded = true;
+      return makeHealthyConn();
+    };
+
+    try {
+      const rt = new AuditWorkerRuntime({
+        rabbitUrl: 'amqp://unused:unused@127.0.0.1:1',
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 200,
+        retryDelaysMs: [10]
+      });
+
+      const t0 = Date.now();
+      const firstOk = await rt.connectBroker();
+      const elapsed = Date.now() - t0;
+
+      assert.equal(firstOk, false, 'First connectBroker must return false on createConfirmChannel failure');
+      assert.equal(stalledCloseCalls, 1, 'Stalled close must have been invoked');
+      assert.equal((rt as any).connecting, false, 'connecting flag must be released even when close() never resolves');
+      assert.ok(elapsed < 1_800, `connectBroker must settle within bounded cleanup timeout (took ${elapsed}ms)`);
+
+      // Wait for automatic reconnect to attempt 2 with fresh resources
+      const deadline = Date.now() + 2_000;
+      while (!reconnectSucceeded && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(attempts >= 2 && reconnectSucceeded, true, `Expected automatic reconnect attempt 2 (attempts=${attempts})`);
+      assert.ok((rt as any).conn !== null, 'Worker must hold fresh healthy connection after reconnect');
+
+      // Stop must terminate cleanly and block future reconnect/restart
+      const stopRes = await rt.stop(500, false);
+      assert.equal(stopRes.ok, true);
+      const countAfterStop = attempts;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(attempts, countAfterStop, 'Worker must not reconnect after terminal stop()');
+      console.log(`  ✅ 6. R60: stalled setup cleanup settles (${elapsed}ms), releases connecting, reconnects cleanly, stops permanently`);
+    } finally {
+      (amqplib as any).connect = origConnect;
+    }
+  }
+
+  console.log('\n🎉 Phase 7B Worker Lifecycle Tests: 7 passed, 0 failed');
   process.exit(0);
 }
 

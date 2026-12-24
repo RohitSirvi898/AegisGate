@@ -14,6 +14,8 @@
     "test:phase5:integration": "tsx src/__tests__/phase5Integration.test.ts",
     "test:phase7:integration": "tsx src/__tests__/phase7Integration.test.ts",
     "test:phase7c:integration": "tsx src/__tests__/phase7cOperationalReadiness.test.ts",
+    "test:phase8:resilience": "tsx src/__tests__/phase8Resilience.test.ts",
+    "test:phase8:delivery": "tsx src/__tests__/phase8DeliveryIntegration.test.ts",
     "lint": "tsc --noEmit"
   },
   "keywords": [],

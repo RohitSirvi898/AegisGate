@@ -154,6 +154,18 @@ export function forwardToUpstream(
   let connected = false;
   let upstreamReq: http.ClientRequest | null = null;
   let upstreamRes: http.IncomingMessage | null = null;
+  let attachedSocket: import('node:net').Socket | null = null;
+  let socketHandshakeEvent: 'connect' | 'secureConnect' | null = null;
+  let onSocketHandshake: (() => void) | null = null;
+
+  const detachSocketHandshakeListener = () => {
+    if (attachedSocket && socketHandshakeEvent && onSocketHandshake) {
+      attachedSocket.removeListener(socketHandshakeEvent, onSocketHandshake);
+    }
+    attachedSocket = null;
+    socketHandshakeEvent = null;
+    onSocketHandshake = null;
+  };
   let capturedChunks: Buffer[] | null = null;
   let capturedBytes = 0;
 
@@ -191,6 +203,7 @@ export function forwardToUpstream(
     if (permitReleased) return;
     permitReleased = true;
     clearTimers();
+    detachSocketHandshakeListener();
     res.off('finish', onDownstreamFinish);
     res.off('close', onDownstreamClose);
     res.off('error', onDownstreamError);
@@ -263,6 +276,7 @@ export function forwardToUpstream(
       (proxyRes) => {
         upstreamRes = proxyRes;
         connected = true;
+        detachSocketHandshakeListener();
         if (connectTimer) {
           clearTimeout(connectTimer);
           connectTimer = null;
@@ -399,30 +413,33 @@ export function forwardToUpstream(
     totalTimer.unref?.();
 
     upstreamReq.on('socket', (socket) => {
-      if (isHttps) {
-        socket.once('secureConnect', () => {
-          connected = true;
-          if (connectTimer) {
-            clearTimeout(connectTimer);
-            connectTimer = null;
-          }
-        });
-      } else {
-        socket.once('connect', () => {
-          connected = true;
-          if (connectTimer) {
-            clearTimeout(connectTimer);
-            connectTimer = null;
-          }
-        });
-      }
-      if (!socket.connecting) {
+      detachSocketHandshakeListener();
+      const markConnected = () => {
+        detachSocketHandshakeListener();
         connected = true;
         if (connectTimer) {
           clearTimeout(connectTimer);
           connectTimer = null;
         }
+      };
+
+      const tlsSocket = socket as import('node:tls').TLSSocket & { secureConnecting?: boolean };
+      const isHandshakePending = isHttps
+        ? Boolean(socket.connecting || tlsSocket.secureConnecting !== false)
+        : Boolean(socket.connecting);
+
+      if (!isHandshakePending) {
+        markConnected();
+        return;
       }
+
+      // Only attach the handshake listener when the socket has not yet completed
+      // its TCP connect (HTTP) or TLS handshake (HTTPS). Reused keep-alive sockets
+      // never re-emit connect/secureConnect, so attaching unconditionally leaks closures.
+      attachedSocket = socket;
+      socketHandshakeEvent = isHttps ? 'secureConnect' : 'connect';
+      onSocketHandshake = markConnected;
+      socket.once(socketHandshakeEvent, markConnected);
     });
 
     upstreamReq.on('error', () => {
