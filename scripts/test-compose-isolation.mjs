@@ -69,7 +69,7 @@ const derivedCompose = sourceCompose
   .replace(/^\s*container_name:.*\r?\n/gm, '')
   .replace(/context:\s*\.\/services\//g, `context: ${repoRoot.replace(/\\/g, '/')}/services/`)
   .replace(/"127\.0\.0\.1:8080:8080"/g, '"127.0.0.1::8080"')
-  .replace(/"127\.0\.0\.1:5173:80"/g, '"127.0.0.1::80"');
+  .replace(/"127\.0\.0\.1:5173:8080"/g, '"127.0.0.1::8080"');
 
 fs.writeFileSync(tempComposePath, derivedCompose, 'utf8');
 fs.writeFileSync(
@@ -83,6 +83,7 @@ fs.writeFileSync(
     `REDIS_PASSWORD=${redisPass}`,
     `RABBITMQ_USER=${rmqUser}`,
     `RABBITMQ_PASSWORD=${rmqPass}`,
+    `VITE_GATEWAY_URL=http://localhost:8080`,
     `TRUSTED_PROXY_CIDRS=`
   ].join('\n') + '\n',
   'utf8'
@@ -130,12 +131,20 @@ try {
     const gwCid = getServiceCid('gateway-core');
     const dashCid = getServiceCid('admin-dashboard');
     const gwPortOut = docker(['port', gwCid, '8080/tcp']);
-    const dashPortOut = docker(['port', dashCid, '80/tcp']);
+    const dashPortOut = docker(['port', dashCid, '8080/tcp']);
     assert.match(gwPortOut, /^127\.0\.0\.1:\d+$/);
     assert.match(dashPortOut, /^127\.0\.0\.1:\d+$/);
 
     const gwPort = Number(gwPortOut.split(':')[1]);
     const dashPort = Number(dashPortOut.split(':')[1]);
+
+    const liveRes = await fetch(`http://127.0.0.1:${gwPort}/livez`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.headers.get('cache-control'), 'no-store');
+
+    const readyRes = await fetch(`http://127.0.0.1:${gwPort}/readyz`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(readyRes.status, 200);
+    assert.equal(readyRes.headers.get('cache-control'), 'no-store');
 
     let gwStatus = 0;
     for (let i = 0; i < 15; i++) {
@@ -151,6 +160,19 @@ try {
 
     const dashRes = await fetch(`http://127.0.0.1:${dashPort}/`, { signal: AbortSignal.timeout(3000) });
     assert.equal(dashRes.status, 200);
+    const dashHealth = await fetch(`http://127.0.0.1:${dashPort}/healthz`, { signal: AbortSignal.timeout(3000) });
+    assert.equal(dashHealth.status, 200);
+  });
+
+  await check('all application containers are healthy and run as non-root UIDs', () => {
+    for (const svc of ['gateway-core', 'async-audit-worker', 'admin-dashboard']) {
+      const cid = getServiceCid(svc);
+      const health = docker(['inspect', cid, '--format', '{{.State.Health.Status}}']);
+      assert.equal(health, 'healthy', `${svc} health is ${health}`);
+      const uid = Number(docker(['exec', cid, 'id', '-u']));
+      assert.ok(Number.isInteger(uid) && uid > 0, `${svc} must run as non-root UID, got ${uid}`);
+      console.log(`    (${svc} uid=${uid}, health=${health})`);
+    }
   });
 
   await check('Redis authentication enforced (auth PING=PONG, unauth PING rejected with NOAUTH)', () => {
@@ -221,7 +243,114 @@ try {
     assert.equal(connected, true, 'Audit worker logs must confirm MongoDB and RabbitMQ connectivity');
   });
 
-  await check('dev-ports override maps dependencies strictly to 127.0.0.1', () => {
+  await check('named-volume persistence survives container recreation for Redis, MongoDB, and RabbitMQ', () => {
+    const sentinel = `p7b_persist_${runId}`;
+    const cacheCid = getServiceCid('aegis-cache');
+    const dbCid = getServiceCid('aegis-db');
+    const rmqCid = getServiceCid('aegis-queue');
+
+    // Write sentinel values
+    docker(['exec', '-e', `REDISCLI_AUTH=${redisPass}`, cacheCid, 'redis-cli', 'SET', 'p7b:sentinel', sentinel]);
+    docker([
+      'exec', dbCid, 'mongosh', '--quiet',
+      '--username', mongoUser, '--password', mongoPass,
+      '--authenticationDatabase', 'admin',
+      'aegis_gate_rehearsal',
+      '--eval', `db.p7b_persist.insertOne({ key: "sentinel", value: "${sentinel}" })`
+    ]);
+    docker(['exec', rmqCid, 'rabbitmqctl', 'eval', `rabbit_amqqueue:declare({resource, <<"/">>, queue, <<"p7b.persist.${runId}">>}, true, false, [], none, <<"${rmqUser}">>).`]);
+    // Publish a persistent message (delivery_mode=2) via rabbitmqadmin so we verify MESSAGE survival too.
+    docker([
+      'exec', rmqCid, 'rabbitmqadmin',
+      '-u', rmqUser, '-p', rmqPass,
+      'publish', 'exchange=amq.default',
+      `routing_key=p7b.persist.${runId}`,
+      `payload=${sentinel}`,
+      'properties={"delivery_mode":2}'
+    ]);
+
+    // Recreate all three dependency containers while preserving named volumes
+    docker(['compose', ...composeArgs, 'up', '-d', '--force-recreate', '--wait', '--wait-timeout', '120', 'aegis-cache', 'aegis-queue', 'aegis-db'], { timeout: 180_000 });
+
+    const newCacheCid = getServiceCid('aegis-cache');
+    const newDbCid = getServiceCid('aegis-db');
+    const newRmqCid = getServiceCid('aegis-queue');
+
+    const redisVal = docker(['exec', '-e', `REDISCLI_AUTH=${redisPass}`, newCacheCid, 'redis-cli', 'GET', 'p7b:sentinel']);
+    assert.equal(redisVal, sentinel, `Redis sentinel did not persist (got "${redisVal}")`);
+
+    const mongoVal = docker([
+      'exec', newDbCid, 'mongosh', '--quiet',
+      '--username', mongoUser, '--password', mongoPass,
+      '--authenticationDatabase', 'admin',
+      'aegis_gate_rehearsal',
+      '--eval', 'db.p7b_persist.findOne({ key: "sentinel" })?.value'
+    ]);
+    assert.equal(mongoVal, sentinel, `MongoDB sentinel did not persist (got "${mongoVal}")`);
+
+    const rmqQueues = docker(['exec', newRmqCid, 'rabbitmqctl', 'list_queues', 'name', 'durable']);
+    assert.ok(rmqQueues.includes(`p7b.persist.${runId}`), 'Durable RabbitMQ queue did not persist across recreation');
+    const rmqMsg = docker([
+      'exec', newRmqCid, 'rabbitmqadmin',
+      '-u', rmqUser, '-p', rmqPass,
+      'get', `queue=p7b.persist.${runId}`, 'count=1', 'ackmode=ack_requeue_false'
+    ]);
+    assert.ok(rmqMsg.includes(sentinel), 'Persistent RabbitMQ message did not survive container recreation');
+  });
+
+  await check('dependency outage flips gateway /readyz to 503 and recovers to 200 automatically', async () => {
+    const getGwPort = () => {
+      const cid = getServiceCid('gateway-core');
+      return Number(docker(['port', cid, '8080/tcp']).split(':')[1]);
+    };
+
+    // Wait briefly in case the preceding recreation test restarted gateway-core
+    for (let i = 0; i < 10; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${getGwPort()}/readyz`, { signal: AbortSignal.timeout(3000) });
+        if (r.status === 200) break;
+      } catch {
+        // retry while gateway settles
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+
+    // Stop Redis briefly to simulate a real dependency outage
+    docker(['compose', ...composeArgs, 'stop', 'aegis-cache'], { timeout: 30_000 });
+    let saw503 = false;
+    for (let i = 0; i < 12; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${getGwPort()}/readyz`, { signal: AbortSignal.timeout(3000) });
+        if (r.status === 503) { saw503 = true; break; }
+      } catch {
+        // retry on transient connection reset
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+    assert.equal(saw503, true, 'Gateway /readyz must return 503 during Redis outage');
+
+    // Restart Redis and confirm automatic recovery without restarting gateway
+    docker(['compose', ...composeArgs, 'up', '-d', '--wait', '--wait-timeout', '60', 'aegis-cache'], { timeout: 90_000 });
+    let recovered = false;
+    for (let i = 0; i < 15; i++) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${getGwPort()}/readyz`, { signal: AbortSignal.timeout(3000) });
+        if (r.status === 200) { recovered = true; break; }
+      } catch {
+        // retry while recovering
+      }
+      await new Promise((res) => setTimeout(res, 1000));
+    }
+    assert.equal(recovered, true, 'Gateway /readyz must recover to 200 after Redis returns');
+  });
+
+  await check('built dashboard bundle embeds the configured VITE_GATEWAY_URL origin', () => {
+    const dashCid = getServiceCid('admin-dashboard');
+    const bundleMatches = docker(['exec', dashCid, 'sh', '-c', 'grep -rl "http://localhost:8080" /usr/share/nginx/html/assets/ | head -n 1']);
+    assert.ok(bundleMatches.length > 0, 'Built dashboard bundle must contain configured VITE_GATEWAY_URL');
+  });
+
+  await check('dev-ports override maps dependencies strictly to 127.0.0.1 and prod config validates', () => {
     const rendered = docker([
       'compose',
       '-f', path.join(repoRoot, 'docker-compose.yml'),
@@ -231,6 +360,19 @@ try {
     ]);
     assert.equal(/0\.0\.0\.0/.test(rendered), false, 'dev-ports must never publish 0.0.0.0');
     assert.equal(/host_ip:\s*127\.0\.0\.1/.test(rendered), true, 'dev-ports must bind 127.0.0.1');
+
+    const prodRendered = docker([
+      'compose',
+      '-f', path.join(repoRoot, 'docker-compose.prod.yml'),
+      '--env-file', tempEnvPath,
+      'config'
+    ]);
+    assert.ok(prodRendered.includes('aegis_prod_redis_data'), 'prod compose must define Redis named volume');
+    assert.ok(prodRendered.includes('aegis_prod_rabbitmq_data'), 'prod compose must define RabbitMQ named volume');
+    assert.ok(prodRendered.includes('aegis_prod_mongo_data'), 'prod compose must define MongoDB named volume');
+    assert.ok(prodRendered.includes('aegis-cache'), 'prod compose must use stable aegis-cache DNS');
+    assert.ok(prodRendered.includes('aegis-queue'), 'prod compose must use stable aegis-queue DNS');
+    assert.ok(prodRendered.includes('aegis-db'), 'prod compose must use stable aegis-db DNS');
   });
 
   console.log(`\n==================================================`);

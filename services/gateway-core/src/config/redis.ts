@@ -27,6 +27,9 @@ const REDIS_HOST = process.env.REDIS_HOST || 'localhost';
 const REDIS_PORT = Number(process.env.REDIS_PORT) || 6379;
 
 const COMMON_REDIS_OPTIONS = {
+  // Phase 7B closeout: Defer socket creation until runtime config is validated
+  // and startup explicitly connects.
+  lazyConnect: true,
   maxRetriesPerRequest: 3,
   enableOfflineQueue: false,
   commandTimeout: 1000,

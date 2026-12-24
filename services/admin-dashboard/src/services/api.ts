@@ -17,7 +17,92 @@ const getEnvVar = (key: string): string | undefined => {
   return undefined;
 };
 
-const baseURL = getEnvVar('VITE_GATEWAY_URL') || getEnvVar('VITE_API_BASE_URL') || 'http://localhost:8080';
+export function resolveGatewayBaseUrl(
+  configuredOverride?: string,
+  isProdOverride?: boolean
+): { url: string; error: string | null } {
+  const configured = (
+    configuredOverride !== undefined
+      ? configuredOverride
+      : (getEnvVar('VITE_GATEWAY_URL') || getEnvVar('VITE_API_BASE_URL') || '')
+  ).trim();
+  const isProdBuild = isProdOverride !== undefined
+    ? isProdOverride
+    : (() => {
+        try {
+          return typeof import.meta !== 'undefined' && Boolean((import.meta as any).env?.PROD);
+        } catch {
+          return false;
+        }
+      })();
+
+  if (!configured) {
+    if (isProdBuild) {
+      return {
+        url: '',
+        error: 'VITE_GATEWAY_URL is not configured for this production build. Rebuild the dashboard with an explicit gateway origin.'
+      };
+    }
+    return { url: 'http://localhost:8080', error: null };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(configured);
+  } catch {
+    return {
+      url: '',
+      error: 'VITE_GATEWAY_URL is not a valid absolute URL.'
+    };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      url: '',
+      error: 'VITE_GATEWAY_URL must use http: or https:.'
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      url: '',
+      error: 'VITE_GATEWAY_URL must not contain embedded credentials.'
+    };
+  }
+
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return {
+      url: '',
+      error: 'VITE_GATEWAY_URL must be an origin only (no path, query string, or fragment).'
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isLocalHost = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  if (isProdBuild && !isLocalHost && parsed.protocol !== 'https:') {
+    return {
+      url: '',
+      error: 'Remote production VITE_GATEWAY_URL must use HTTPS.'
+    };
+  }
+
+  return { url: parsed.origin, error: null };
+}
+
+const resolvedGateway = resolveGatewayBaseUrl();
+export const gatewayConfigError: string | null = resolvedGateway.error;
+const baseURL = resolvedGateway.url;
+
+/**
+ * R51: Centralized fetch wrapper that blocks all outgoing API requests (and prevents
+ * Authorization header transmission) when gateway origin configuration is invalid.
+ */
+function gatewayFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (gatewayConfigError || !baseURL) {
+    throw new ApiError(gatewayConfigError || 'Gateway origin is not configured.', 0);
+  }
+  return fetch(url, init);
+}
 
 export const getAuthHeader = (): Record<string, string> => {
   let token: string | null = null;
@@ -140,7 +225,7 @@ export interface TelemetryResponse {
 }
 
 export const fetchProjects = async (token?: string): Promise<Project[]> => {
-  const response = await fetch(`${baseURL}/api/v1/projects`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/projects`, {
     headers: {
       ...getAuthHeader(),
       ...(token ? { Authorization: `Bearer ${token}` } : {})
@@ -157,7 +242,7 @@ export const createProject = async (
   token?: string
 ): Promise<ProvisionedProjectResult> => {
   const projectName = (params.projectName || params.name || '').trim();
-  const response = await fetch(`${baseURL}/api/v1/projects`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/projects`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -180,7 +265,7 @@ export const rotateProjectApiKey = async (
   token?: string,
   expectedVersion?: number
 ): Promise<ProvisionedProjectResult> => {
-  const response = await fetch(`${baseURL}/api/v1/projects/${projectId}/rotate-key`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/projects/${projectId}/rotate-key`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -203,7 +288,7 @@ export const revokeProjectApiKey = async (
   token?: string,
   expectedVersion?: number
 ): Promise<{ project: Project }> => {
-  const response = await fetch(`${baseURL}/api/v1/projects/${projectId}/revoke-key`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/projects/${projectId}/revoke-key`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -226,7 +311,7 @@ export const updateProjectSettings = async (
   settings: Partial<Project>,
   token?: string
 ): Promise<Project> => {
-  const response = await fetch(`${baseURL}/api/v1/projects/${projectId}`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/projects/${projectId}`, {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
@@ -248,7 +333,7 @@ export const fetchDeadLetterLogs = async (
   projectId: string,
   token?: string
 ): Promise<DeadLetterLog[]> => {
-  const response = await fetch(`${baseURL}/api/v1/analytics/dlq`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/analytics/dlq`, {
     headers: {
       'X-Project-Id': projectId,
       ...getAuthHeader(),
@@ -271,7 +356,7 @@ export const fetchDlqStats = async (projectId?: string, token?: string): Promise
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(projectId ? { 'X-Project-Id': projectId } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/analytics/dlq`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/analytics/dlq`, {
     headers,
     signal: AbortSignal.timeout(3000)
   });
@@ -288,7 +373,7 @@ export const retryDeadLetterMessage = async (
   projectId: string,
   token?: string
 ): Promise<void> => {
-  const response = await fetch(`${baseURL}/api/v1/analytics/dlq/${messageId}/retry`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/analytics/dlq/${messageId}/retry`, {
     method: 'POST',
     headers: {
       'X-Project-Id': projectId,
@@ -308,7 +393,7 @@ export const purgeDeadLetterMessage = async (
   projectId: string,
   token?: string
 ): Promise<void> => {
-  const response = await fetch(`${baseURL}/api/v1/analytics/dlq/${messageId}`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/analytics/dlq/${messageId}`, {
     method: 'DELETE',
     headers: {
       'X-Project-Id': projectId,
@@ -355,7 +440,7 @@ export const fetchJailedIpsPage = async (token?: string): Promise<JailedIpsPageR
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/admin/jailed-ips`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/admin/jailed-ips`, {
     headers,
     signal: AbortSignal.timeout(3000)
   });
@@ -382,7 +467,7 @@ export const unbanClientIp = async (ip: string, token?: string): Promise<void> =
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/admin/unban`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/admin/unban`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ ip })
@@ -398,7 +483,7 @@ export const fetchCircuitBreakers = async (token?: string): Promise<CircuitBreak
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/admin/circuit-breakers`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/admin/circuit-breakers`, {
     headers,
     signal: AbortSignal.timeout(3000)
   });
@@ -414,7 +499,7 @@ export const fetchAdminMetrics = async (token?: string): Promise<OperatorMetrics
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/admin/metrics`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/admin/metrics`, {
     headers,
     signal: AbortSignal.timeout(3000)
   });
@@ -430,7 +515,7 @@ export const fetchTelemetry = async (projectId: string, token?: string): Promise
     ...getAuthHeader(),
     ...(token ? { Authorization: `Bearer ${token}` } : {})
   };
-  const response = await fetch(`${baseURL}/api/v1/analytics/telemetry`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/analytics/telemetry`, {
     headers,
     signal: AbortSignal.timeout(3000)
   });
@@ -447,7 +532,7 @@ export interface AuthUser {
 }
 
 export const login = async (credentials: { email: string; password: string }): Promise<{ token: string; user?: AuthUser }> => {
-  const response = await fetch(`${baseURL}/api/v1/auth/login`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/auth/login`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json'
@@ -465,7 +550,7 @@ export const login = async (credentials: { email: string; password: string }): P
 };
 
 export const register = async (credentials: { email: string; password: string }): Promise<{ token: string; user?: AuthUser }> => {
-  const response = await fetch(`${baseURL}/api/v1/auth/register`, {
+  const response = await gatewayFetch(`${baseURL}/api/v1/auth/register`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json'

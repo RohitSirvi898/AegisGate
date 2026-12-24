@@ -363,6 +363,48 @@ async function runTests() {
     );
   });
 
+  console.log('\n--- Suite 4: R51 Gateway Origin Enforcement ---');
+
+  await test('resolveGatewayBaseUrl rejects credentials, paths, queries, fragments, missing prod, and non-HTTPS remote prod', async () => {
+    const { resolveGatewayBaseUrl } = await import('../services/api.js');
+    assert.ok(resolveGatewayBaseUrl('', true).error, 'Empty prod URL must fail');
+    assert.ok(resolveGatewayBaseUrl('http://api.example.com', true).error, 'Non-HTTPS remote prod URL must fail');
+    assert.ok(resolveGatewayBaseUrl('https://user:pass@api.example.com', true).error, 'Embedded creds must fail');
+    assert.ok(resolveGatewayBaseUrl('https://api.example.com/subpath', true).error, 'Path must fail');
+    assert.ok(resolveGatewayBaseUrl('https://api.example.com?foo=1', true).error, 'Query string must fail');
+    assert.ok(resolveGatewayBaseUrl('https://api.example.com#frag', true).error, 'Fragment must fail');
+    assert.equal(resolveGatewayBaseUrl('https://api.example.com', true).url, 'https://api.example.com');
+    assert.equal(resolveGatewayBaseUrl('http://localhost:8080', true).url, 'http://localhost:8080');
+    assert.equal(resolveGatewayBaseUrl('http://127.0.0.1:8080', true).url, 'http://127.0.0.1:8080');
+    assert.equal(resolveGatewayBaseUrl('http://[::1]:8080', true).url, 'http://[::1]:8080');
+    assert.equal(resolveGatewayBaseUrl('http://[::1]:8080', true).error, null);
+  });
+
+  await test('invalid gateway config blocks outgoing requests and transmits zero Authorization headers', async () => {
+    const origUrl = process.env.VITE_GATEWAY_URL;
+    let calls = 0;
+    const origHandler = mockFetchHandler;
+    mockFetchHandler = async () => {
+      calls += 1;
+      return new Response('{}', { status: 200 });
+    };
+    try {
+      process.env.VITE_GATEWAY_URL = 'https://user:secret_pass@api.example.com/bad';
+      const modUrl = `../services/api.js?r51_invalid=${Date.now()}`;
+      const badApi = await import(modUrl);
+      assert.ok(badApi.gatewayConfigError);
+      assert.equal(String(badApi.gatewayConfigError).includes('secret_pass'), false);
+      mockLocalStorage.setItem('aegis_token', 'sensitive-bearer-token');
+      await assert.rejects(() => badApi.fetchProjects('sensitive-bearer-token'), /embedded credentials/i);
+      await assert.rejects(() => badApi.login({ email: 'a@example.test', password: 'x' }), /embedded credentials/i);
+      assert.equal(calls, 0, 'Zero outgoing fetch calls may occur with invalid config');
+    } finally {
+      mockFetchHandler = origHandler;
+      if (origUrl === undefined) delete process.env.VITE_GATEWAY_URL;
+      else process.env.VITE_GATEWAY_URL = origUrl;
+    }
+  });
+
   console.log(`\n==================================================`);
   console.log(`Results: ${passed} passed, ${failed} failed`);
   console.log(`==================================================\n`);

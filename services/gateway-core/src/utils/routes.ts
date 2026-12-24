@@ -5,11 +5,19 @@ export const CONTROL_PLANE_PREFIXES = [
   '/api/v1/admin'
 ] as const;
 
+export const HEALTH_PATHS = ['/livez', '/readyz'] as const;
+
 export const RESERVED_NAMESPACE_PREFIXES = [
   ...CONTROL_PLANE_PREFIXES,
+  ...HEALTH_PATHS,
   '/api/v1/users',
   '/api/v1/payments'
 ] as const;
+
+export function isHealthPath(urlOrPath: string): boolean {
+  const norm = normalizeRoutePath(urlOrPath);
+  return HEALTH_PATHS.some((p) => norm === p || norm.startsWith(`${p}/`));
+}
 
 export function stripQueryAndFragment(urlOrPath: string): string {
   const withoutHash = urlOrPath.split('#')[0] || '';

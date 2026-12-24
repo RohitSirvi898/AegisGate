@@ -32,6 +32,95 @@ export interface JwtConfig {
   expiresIn: string;
 }
 
+export interface RuntimeConfig {
+  nodeEnv: string;
+  isProduction: boolean;
+  port: number;
+  mongoUri: string;
+  redisUrl: string;
+  rabbitmqUrl: string;
+  startupTimeoutMs: number;
+  shutdownTimeoutMs: number;
+  jwt: JwtConfig;
+}
+
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number, name: string): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(`FATAL: ${name} must be an integer between ${min} and ${max}.`);
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`FATAL: ${name} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+export function validateConnectionUrl(
+  raw: string | undefined,
+  name: string,
+  allowedProtocols: readonly string[],
+  required: boolean
+): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) {
+    if (required) {
+      throw new Error(`FATAL: ${name} environment variable is missing or empty.`);
+    }
+    return '';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`FATAL: ${name} is not a valid URL.`);
+  }
+
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    throw new Error(`FATAL: ${name} must use one of: ${allowedProtocols.join(', ')}.`);
+  }
+
+  if (!parsed.hostname) {
+    throw new Error(`FATAL: ${name} must specify a valid hostname.`);
+  }
+
+  return value;
+}
+
+export function validateRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
+  const nodeEnv = (env.NODE_ENV || 'development').trim().toLowerCase();
+  const isProduction = nodeEnv === 'production';
+
+  const secret = validateJwtSecret(env.JWT_SECRET);
+  const issuer = (env.JWT_ISSUER || 'aegisgate-control-plane').trim();
+  const audience = (env.JWT_AUDIENCE || 'aegisgate-dashboard').trim();
+  const expiresIn = (env.JWT_EXPIRES_IN || '24h').trim();
+  if (!issuer || !audience) {
+    throw new Error('FATAL: JWT_ISSUER and JWT_AUDIENCE must be non-empty strings.');
+  }
+
+  const port = parseBoundedInt(env.PORT, 8080, 1, 65535, 'PORT');
+  const startupTimeoutMs = parseBoundedInt(env.STARTUP_TIMEOUT_MS, 30_000, 1_000, 120_000, 'STARTUP_TIMEOUT_MS');
+  const shutdownTimeoutMs = parseBoundedInt(env.SHUTDOWN_TIMEOUT_MS, 10_000, 500, 60_000, 'SHUTDOWN_TIMEOUT_MS');
+
+  const mongoUri = validateConnectionUrl(env.MONGO_URI, 'MONGO_URI', ['mongodb:', 'mongodb+srv:'], isProduction);
+  const redisUrl = validateConnectionUrl(env.REDIS_URL, 'REDIS_URL', ['redis:', 'rediss:'], isProduction);
+  const rabbitmqUrl = validateConnectionUrl(env.RABBITMQ_URL, 'RABBITMQ_URL', ['amqp:', 'amqps:'], isProduction);
+
+  return {
+    nodeEnv,
+    isProduction,
+    port,
+    mongoUri,
+    redisUrl,
+    rabbitmqUrl,
+    startupTimeoutMs,
+    shutdownTimeoutMs,
+    jwt: { secret, issuer, audience, expiresIn }
+  };
+}
+
 export function validateJwtSecret(rawSecret: string | undefined): string {
   const secret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
 

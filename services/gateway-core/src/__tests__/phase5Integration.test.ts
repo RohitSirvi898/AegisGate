@@ -156,6 +156,9 @@ try {
   const { getJwtConfig } = await import('../config/env.js');
 
   await waitFor(async () => {
+    if (redisMod.redisClient.status === 'wait') {
+      await redisMod.redisClient.connect();
+    }
     const pong = await redisMod.redisClient.ping();
     if (pong !== 'PONG') throw new Error(`Expected PONG got ${pong}`);
   }, 'Redis readiness');

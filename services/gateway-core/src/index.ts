@@ -9,8 +9,9 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 
-import { getJwtConfig } from './config/env.js';
-import { initQueue, shutdownQueue } from './config/queue.js';
+import { validateRuntimeConfig, type RuntimeConfig } from './config/env.js';
+import { initQueue, isQueuePublisherReady, shutdownQueue } from './config/queue.js';
+import { redisClient } from './config/redis.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
 import { createCircuitBreakerMiddleware } from './middleware/circuitBreaker.js';
 import { ingressBodyMiddleware, ingressFramingCheckMiddleware } from './middleware/ingressBody.js';
@@ -28,15 +29,13 @@ import { usersRouter } from './routes/users.js';
 import { getOrSetRequestId, requestIdMiddleware, sendGatewayError } from './utils/errors.js';
 import { getClientIp, getClientIpFull } from './utils/ip.js';
 import { latencyTracker } from './utils/latencyTracker.js';
-import { isAmbiguousPath, isReservedNamespacePath, RESERVED_NAMESPACE_PREFIXES } from './utils/routes.js';
+import { isAmbiguousPath, isHealthPath, isReservedNamespacePath, normalizeRoutePath, RESERVED_NAMESPACE_PREFIXES } from './utils/routes.js';
 import {
   ssrfHttpAgent,
   ssrfHttpsAgent,
   validateTargetUrl,
   type SafeLookupOptions
 } from './utils/ssrf.js';
-
-const PORT = process.env.PORT || 8080;
 
 const DEFAULT_CORS_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
 
@@ -52,6 +51,174 @@ export function getAllowedCorsOrigins(): Set<string> {
   return new Set(origins.length > 0 ? origins : DEFAULT_CORS_ORIGINS);
 }
 
+export interface DependencyHealthSnapshot {
+  mongo: boolean;
+  redis: boolean;
+  rabbitmq: boolean;
+  checkedAtMs: number;
+}
+
+export interface DependencyCheckProbes {
+  checkMongo?: () => Promise<boolean>;
+  checkRedis?: () => Promise<boolean>;
+  checkRabbit?: () => boolean;
+}
+
+export interface GatewayLifecycle {
+  isInitialized(): boolean;
+  isShuttingDown(): boolean;
+  markInitialized(): void;
+  markShuttingDown(): void;
+  getReadiness(): Promise<{ ready: boolean; checks: { mongo: 'ok' | 'unavailable'; redis: 'ok' | 'unavailable'; rabbitmq: 'ok' | 'unavailable' } }>;
+  startRefresh(intervalMs?: number): void;
+  stopRefresh(): void;
+}
+
+const DEFAULT_HEALTH_CACHE_TTL_MS = 2_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 1_000;
+
+async function withTimeoutBool(fn: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      fn().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function createGatewayLifecycle(options?: {
+  initiallyInitialized?: boolean;
+  cacheTtlMs?: number;
+  probeTimeoutMs?: number;
+  probes?: DependencyCheckProbes;
+}): GatewayLifecycle {
+  let initialized = options?.initiallyInitialized ?? true;
+  let shuttingDown = false;
+  const cacheTtlMs = options?.cacheTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS;
+  const probeTimeoutMs = options?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+
+  let snapshot: DependencyHealthSnapshot = {
+    mongo: false,
+    redis: false,
+    rabbitmq: false,
+    checkedAtMs: 0
+  };
+  let mongoInflight: Promise<boolean> | null = null;
+  let redisInflight: Promise<boolean> | null = null;
+  let inflight: Promise<DependencyHealthSnapshot> | null = null;
+  let refreshTimer: NodeJS.Timeout | null = null;
+
+  const checkMongo = options?.probes?.checkMongo ?? (async () => {
+    if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) return false;
+    await mongoose.connection.db.admin().ping();
+    return true;
+  });
+
+  const checkRedis = options?.probes?.checkRedis ?? (async () => {
+    if (redisClient.status !== 'ready') return false;
+    const pong = await redisClient.ping();
+    return pong === 'PONG';
+  });
+
+  const checkRabbit = options?.probes?.checkRabbit ?? (() => isQueuePublisherReady());
+
+  // R49: Permit at most ONE outstanding underlying probe per dependency so timed-out
+  // probes never accumulate concurrently against a stalled MongoDB or Redis.
+  const runSingleFlightProbe = (
+    current: Promise<boolean> | null,
+    setCurrent: (p: Promise<boolean> | null) => void,
+    fn: () => Promise<boolean>
+  ): Promise<boolean> => {
+    const p = current ?? fn()
+      .catch(() => false)
+      .finally(() => { setCurrent(null); });
+    if (!current) setCurrent(p);
+    return withTimeoutBool(() => p, probeTimeoutMs);
+  };
+
+  const runChecks = async (): Promise<DependencyHealthSnapshot> => {
+    if (inflight) return inflight;
+    inflight = (async () => {
+      try {
+        const [mongoOk, redisOk] = await Promise.all([
+          runSingleFlightProbe(mongoInflight, (p) => { mongoInflight = p; }, checkMongo),
+          runSingleFlightProbe(redisInflight, (p) => { redisInflight = p; }, checkRedis)
+        ]);
+        const rabbitOk = Boolean(checkRabbit());
+        // R49: Never update snapshot to healthy after shutdown begins.
+        if (!shuttingDown) {
+          snapshot = {
+            mongo: mongoOk,
+            redis: redisOk,
+            rabbitmq: rabbitOk,
+            checkedAtMs: Date.now()
+          };
+        }
+        return snapshot;
+      } finally {
+        inflight = null;
+      }
+    })();
+    return inflight;
+  };
+
+  return {
+    isInitialized: () => initialized,
+    isShuttingDown: () => shuttingDown,
+    markInitialized: () => {
+      if (!shuttingDown) initialized = true;
+    },
+    markShuttingDown: () => {
+      shuttingDown = true;
+    },
+    getReadiness: async () => {
+      if (shuttingDown || !initialized) {
+        return {
+          ready: false,
+          checks: {
+            mongo: snapshot.mongo ? 'ok' : 'unavailable',
+            redis: snapshot.redis ? 'ok' : 'unavailable',
+            rabbitmq: snapshot.rabbitmq ? 'ok' : 'unavailable'
+          }
+        };
+      }
+      const now = Date.now();
+      const stale = snapshot.checkedAtMs === 0 || now - snapshot.checkedAtMs > cacheTtlMs;
+      const current = stale ? await runChecks() : snapshot;
+      const ready = initialized && !shuttingDown && current.mongo && current.redis && current.rabbitmq;
+      return {
+        ready,
+        checks: {
+          mongo: current.mongo ? 'ok' : 'unavailable',
+          redis: current.redis ? 'ok' : 'unavailable',
+          rabbitmq: current.rabbitmq ? 'ok' : 'unavailable'
+        }
+      };
+    },
+    startRefresh: (intervalMs = Math.max(500, Math.floor(cacheTtlMs / 2))) => {
+      if (refreshTimer || shuttingDown) return;
+      void runChecks();
+      refreshTimer = setInterval(() => {
+        if (shuttingDown) return;
+        void runChecks();
+      }, intervalMs);
+      refreshTimer.unref?.();
+    },
+    stopRefresh: () => {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+    }
+  };
+}
+
 export interface CreateAppOptions {
   /**
    * TEST-ONLY outbound agent, DNS, and target-validation overrides for isolated local fixture tests.
@@ -61,6 +228,10 @@ export interface CreateAppOptions {
   testHttpsAgent?: https.Agent;
   testDnsOptions?: SafeLookupOptions;
   testValidateTarget?: (rawUrl: string) => { valid: boolean; reason?: string; canonicalUrl?: string; protocol?: string; hostname?: string; port?: number };
+  /**
+   * Optional lifecycle controller (defaults to initialized=true for standalone createApp() tests).
+   */
+  lifecycle?: GatewayLifecycle;
 }
 
 const HOP_BY_HOP_HEADERS = new Set<string>([
@@ -162,7 +333,9 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   });
 
   app.use((req: Request, res: Response, next: NextFunction): void => {
-    if (isReservedNamespacePath(req.originalUrl || req.url || '')) {
+    const rawUrl = req.originalUrl || req.url || '';
+    // R49: Do not let automatic CORS preflight handling bypass health endpoint method restrictions.
+    if (isReservedNamespacePath(rawUrl) && !isHealthPath(rawUrl)) {
       controlPlaneCors(req, res, next);
       return;
     }
@@ -186,6 +359,95 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
     }
     next();
   });
+
+  // Phase 7B: Lightweight unauthenticated liveness & readiness endpoints.
+  // Reserved BEFORE IP jail, rate limiter, body parser, telemetry, and latency tracking.
+  const lifecycle = appOptions?.lifecycle;
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    const rawUrl = req.originalUrl || req.url || '';
+    if (!isHealthPath(rawUrl)) {
+      next();
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    const normalized = normalizeRoutePath(rawUrl);
+
+    if (normalized !== '/livez' && normalized !== '/readyz') {
+      res.status(404).json({ status: 'not_found' });
+      return;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD');
+      res.status(405).json({ status: 'method_not_allowed' });
+      return;
+    }
+
+    // R49: Reject unexpected or oversized health request bodies without reading unbounded data,
+    // and close the socket cleanly so incomplete requests cannot linger on keep-alive connections.
+    const rejectHealthFraming = (status: number, body: { status: string }) => {
+      res.setHeader('Connection', 'close');
+      res.shouldKeepAlive = false;
+      res.status(status).json(body);
+      res.once('finish', () => {
+        if (req.socket && !req.socket.destroyed) {
+          req.socket.destroy();
+        }
+      });
+    };
+    const hasTransferEncoding = Boolean(req.headers['transfer-encoding']);
+    const rawContentLength = req.headers['content-length'];
+    if (hasTransferEncoding) {
+      rejectHealthFraming(400, { status: 'bad_request' });
+      return;
+    }
+    if (rawContentLength !== undefined) {
+      const lenStr = Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength;
+      if (!/^\d+$/.test((lenStr || '').trim())) {
+        rejectHealthFraming(400, { status: 'bad_request' });
+        return;
+      }
+      if (Number((lenStr || '').trim()) > 0) {
+        rejectHealthFraming(413, { status: 'payload_too_large' });
+        return;
+      }
+    }
+
+    if (normalized === '/livez') {
+      res.status(200).json({ status: 'alive' });
+      return;
+    }
+
+    if (!lifecycle) {
+      res.status(200).json({ status: 'ready' });
+      return;
+    }
+
+    void lifecycle.getReadiness()
+      .then((result) => {
+        if (result.ready) {
+          res.status(200).json({ status: 'ready', checks: result.checks });
+        } else {
+          res.status(503).json({ status: 'not_ready', checks: result.checks });
+        }
+      })
+      .catch(() => {
+        res.status(503).json({ status: 'not_ready' });
+      });
+  });
+
+  // Phase 7B: During initialization or shutdown, do not present regular routes as operational.
+  if (lifecycle) {
+    app.use((req: Request, res: Response, next: NextFunction): void => {
+      if (!lifecycle.isInitialized() || lifecycle.isShuttingDown()) {
+        res.setHeader('Cache-Control', 'no-store');
+        sendGatewayError(res, 503, 'service_unavailable', req, { skipTelemetry: true });
+        return;
+      }
+      next();
+    });
+  }
 
   // R19: Inexpensive framing and announced-size checks BEFORE Redis/DB dependency calls.
   app.use(ingressFramingCheckMiddleware);
@@ -285,36 +547,258 @@ export function createApp(appOptions?: CreateAppOptions): express.Express {
   return app;
 }
 
-export async function startServer(): Promise<http.Server> {
-  // Validate critical configuration before binding the listener (fails fast on missing/default JWT_SECRET)
-  getJwtConfig();
+export interface StartedGateway {
+  server: http.Server;
+  lifecycle: GatewayLifecycle;
+  config: RuntimeConfig;
+  shutdown(reason?: string): Promise<{ ok: boolean; errors: string[] }>;
+}
 
-  const app = createApp();
-  return app.listen(PORT, async () => {
-    console.log(`=================================================`);
-    console.log(`🛡️  AegisGate Core Proxy Server running on port: ${PORT}`);
-    console.log(`🔐 Dynamic SaaS Multi-Tenant Routing & Edge Auth Engaged`);
-    console.log(`⚡ PRD v2.1 Hardened Pipeline Active`);
-    console.log(`=================================================`);
-
-    const MONGO_URI = process.env.MONGO_URI || '';
-    if (MONGO_URI) {
+async function waitForRedisReady(timeoutMs: number): Promise<void> {
+  if (redisClient.status === 'wait') {
+    await redisClient.connect();
+  }
+  if (redisClient.status === 'ready') {
+    const pong = await redisClient.ping();
+    if (pong === 'PONG') return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (redisClient.status === 'ready') {
       try {
-        await mongoose.connect(MONGO_URI, {
-          serverSelectionTimeoutMS: 5000,
-          connectTimeoutMS: 5000,
-          socketTimeoutMS: 10000,
-          waitQueueTimeoutMS: 5000,
-          maxPoolSize: 20
-        });
-        console.log('💾 Connected to MongoDB dedicated AegisGate database.');
-      } catch (err: any) {
-        console.error('❌ Failed to connect to MongoDB in Gateway Core:', err?.name || 'Error');
+        const pong = await redisClient.ping();
+        if (pong === 'PONG') return;
+      } catch {
+        // retry until deadline
       }
     }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error('Redis did not become ready before startup deadline.');
+}
 
-    await initQueue();
+async function runWithDeadline<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms.`)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function createGracefulShutdown(
+  server: http.Server,
+  lifecycle: GatewayLifecycle,
+  shutdownTimeoutMs: number,
+  hooks?: {
+    shutdownQueueFn?: (remainingMs: number) => Promise<void>;
+    destroyAgentsFn?: () => void;
+    disconnectRedisFn?: () => Promise<void>;
+    disconnectMongoFn?: () => Promise<void>;
+  }
+): () => Promise<{ ok: boolean; errors: string[] }> {
+  let shutdownPromise: Promise<{ ok: boolean; errors: string[] }> | null = null;
+
+  return () => {
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = (async () => {
+      // R48: Single shared absolute deadline — never allocate extra wait time once expired.
+      const deadline = Date.now() + Math.max(100, shutdownTimeoutMs);
+      const remainingMs = () => deadline - Date.now();
+      const errors: string[] = [];
+
+      const runBounded = async (label: string, fn: (budgetMs: number) => Promise<void>): Promise<void> => {
+        const budget = remainingMs();
+        if (budget <= 0) {
+          errors.push(`${label}:deadline_exceeded`);
+          return;
+        }
+        try {
+          await runWithDeadline(fn(budget), budget, label);
+        } catch (err: any) {
+          errors.push(`${label}:${err?.name || 'Error'}`);
+        }
+      };
+
+      // 1. Mark readiness unavailable immediately.
+      lifecycle.markShuttingDown();
+      lifecycle.stopRefresh();
+
+      // 2-4. Stop accepting new connections, close idle ones, drain in-flight within shared deadline.
+      try {
+        const closePromise = new Promise<void>((resolve, reject) => {
+          server.close((err) => {
+            if (err && (err as any).code !== 'ERR_SERVER_NOT_RUNNING') reject(err);
+            else resolve();
+          });
+        });
+        server.closeIdleConnections?.();
+
+        const drainBudget = Math.floor(Math.max(0, remainingMs()) * 0.6);
+        if (drainBudget <= 0) {
+          errors.push('http_drain_timeout');
+          server.closeAllConnections?.();
+        } else {
+          let drainTimer: NodeJS.Timeout | null = null;
+          try {
+            await Promise.race([
+              closePromise,
+              new Promise<void>((resolve) => {
+                drainTimer = setTimeout(() => {
+                  errors.push('http_drain_timeout');
+                  server.closeAllConnections?.();
+                  resolve();
+                }, drainBudget);
+              })
+            ]);
+          } finally {
+            if (drainTimer) clearTimeout(drainTimer);
+          }
+        }
+      } catch (err: any) {
+        errors.push(`http_close:${err?.name || 'Error'}`);
+      }
+
+      // 5. Shut down telemetry publisher within remaining global deadline.
+      const queueFn = hooks?.shutdownQueueFn ?? shutdownQueue;
+      await runBounded('queue_shutdown', (budget) => queueFn(budget));
+
+      // 6. Destroy dedicated upstream HTTP/HTTPS agents.
+      try {
+        if (hooks?.destroyAgentsFn) {
+          hooks.destroyAgentsFn();
+        } else {
+          ssrfHttpAgent.destroy();
+          ssrfHttpsAgent.destroy();
+        }
+      } catch (err: any) {
+        errors.push(`agents_destroy:${err?.name || 'Error'}`);
+      }
+
+      // 7. Disconnect Redis and MongoDB within remaining global deadline.
+      await runBounded('redis_disconnect', async () => {
+        if (hooks?.disconnectRedisFn) {
+          await hooks.disconnectRedisFn();
+        } else if (redisClient.status === 'ready' || redisClient.status === 'connect') {
+          await redisClient.quit().then(() => undefined);
+        } else {
+          redisClient.disconnect(false);
+        }
+      });
+      if (errors.some((e) => e.startsWith('redis_disconnect:'))) {
+        try { redisClient.disconnect(false); } catch { /* already closed */ }
+      }
+
+      await runBounded('mongo_disconnect', async () => {
+        if (hooks?.disconnectMongoFn) {
+          await hooks.disconnectMongoFn();
+        } else if (mongoose.connection.readyState !== 0) {
+          await mongoose.disconnect();
+        }
+      });
+
+      return { ok: errors.length === 0, errors };
+    })();
+
+    return shutdownPromise;
+  };
+}
+
+export async function startServer(options?: {
+  lifecycle?: GatewayLifecycle;
+  onShutdownReady?: (shutdown: () => Promise<{ ok: boolean; errors: string[] }>) => void;
+}): Promise<StartedGateway> {
+  // Validate critical configuration BEFORE binding the HTTP listener or touching dependencies.
+  const config = validateRuntimeConfig(process.env);
+  const lifecycle = options?.lifecycle ?? createGatewayLifecycle({ initiallyInitialized: false });
+  if (lifecycle.isShuttingDown()) {
+    throw new Error('FATAL: Gateway shutdown initiated before startup.');
+  }
+  const app = createApp({ lifecycle });
+
+  const server = http.createServer(app);
+  // Make the bounded shutdown controller available IMMEDIATELY after creating the HTTP server,
+  // before binding or waiting on MongoDB/Redis/RabbitMQ initialization.
+  const shutdown = createGracefulShutdown(server, lifecycle, config.shutdownTimeoutMs);
+  options?.onShutdownReady?.(shutdown);
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(config.port, () => resolve());
   });
+
+  if (lifecycle.isShuttingDown()) {
+    await shutdown();
+    throw new Error('FATAL: Gateway shutdown initiated during startup.');
+  }
+
+  console.log(`=================================================`);
+  console.log(`🛡️  AegisGate Core Proxy Server listening on port: ${config.port}`);
+  console.log(`🔐 Dynamic SaaS Multi-Tenant Routing & Edge Auth Engaged`);
+  console.log(`⚡ PRD v2.1 Hardened Pipeline Active (initializing dependencies)`);
+  console.log(`=================================================`);
+
+  const startupDeadline = Date.now() + config.startupTimeoutMs;
+  const remainingStartupMs = () => startupDeadline - Date.now();
+
+  try {
+    if (config.mongoUri) {
+      const budget = remainingStartupMs();
+      if (budget <= 0) throw new Error('Startup deadline exceeded before MongoDB connection.');
+      await runWithDeadline(
+        mongoose.connect(config.mongoUri, {
+          serverSelectionTimeoutMS: Math.min(5_000, budget),
+          connectTimeoutMS: Math.min(5_000, budget),
+          socketTimeoutMS: 10_000,
+          waitQueueTimeoutMS: 5_000,
+          maxPoolSize: 20
+        }),
+        budget,
+        'MongoDB initial connection'
+      );
+      console.log('💾 Connected to MongoDB dedicated AegisGate database.');
+    }
+
+    if (lifecycle.isShuttingDown()) {
+      await shutdown();
+      throw new Error('Gateway shutdown initiated during startup.');
+    }
+
+    if (config.isProduction || config.redisUrl) {
+      const budget = remainingStartupMs();
+      if (budget <= 0) throw new Error('Startup deadline exceeded before Redis readiness.');
+      await runWithDeadline(waitForRedisReady(budget), budget, 'Redis readiness');
+    }
+
+    if (lifecycle.isShuttingDown()) {
+      await shutdown();
+      throw new Error('Gateway shutdown initiated during startup.');
+    }
+
+    const qBudget = remainingStartupMs();
+    if (qBudget <= 0) throw new Error('Startup deadline exceeded before RabbitMQ initialization.');
+    await runWithDeadline(initQueue(), qBudget, 'RabbitMQ publisher initialization');
+
+    if (lifecycle.isShuttingDown()) {
+      await shutdown();
+      throw new Error('Gateway shutdown initiated during startup.');
+    }
+
+    lifecycle.markInitialized();
+    lifecycle.startRefresh();
+  } catch (err: any) {
+    console.error('❌ Gateway startup initialization failed:', err?.name || 'Error');
+    await shutdown().catch(() => {});
+    throw new Error('FATAL: Gateway failed to initialize required dependencies.');
+  }
+
+  return { server, lifecycle, config, shutdown };
 }
 
 const isDirectExecution = (() => {
@@ -327,25 +811,57 @@ const isDirectExecution = (() => {
 })();
 
 if (isDirectExecution) {
-  startServer()
-    .then((server) => {
-      let stopping = false;
-      const handleShutdown = () => {
-        if (stopping) return;
-        stopping = true;
-        server.close(() => {
-          void shutdownQueue(3_000)
-            .catch(() => {})
-            .finally(() => {
-              mongoose.disconnect().catch(() => {}).finally(() => {
-                process.exit(0);
-              });
-            });
-        });
-        setTimeout(() => process.exit(1), 5_000).unref();
-      };
-      process.once('SIGTERM', handleShutdown);
-      process.once('SIGINT', handleShutdown);
+  // R48: Register signal handlers BEFORE asynchronous initialization begins.
+  const lifecycle = createGatewayLifecycle({ initiallyInitialized: false });
+  let shutdownFn: (() => Promise<{ ok: boolean; errors: string[] }>) | null = null;
+  let signalHandled = false;
+
+  const handleSignal = (signal: string) => {
+    if (signalHandled) return;
+    signalHandled = true;
+    lifecycle.markShuttingDown();
+    lifecycle.stopRefresh();
+    console.log(`Received ${signal}; initiating graceful shutdown...`);
+    if (shutdownFn) {
+      void shutdownFn()
+        .then((result) => {
+          if (!result.ok) {
+            console.error('Gateway shutdown completed with errors:', result.errors.join(', '));
+            process.exit(1);
+          }
+          process.exit(0);
+        })
+        .catch(() => process.exit(1));
+    } else {
+      // Shutdown triggered before listener/server bound; release resources cleanly.
+      try { ssrfHttpAgent.destroy(); } catch { /* ignore */ }
+      try { ssrfHttpsAgent.destroy(); } catch { /* ignore */ }
+      try { redisClient.disconnect(false); } catch { /* ignore */ }
+      void mongoose.disconnect().catch(() => {}).finally(() => process.exit(0));
+    }
+  };
+
+  process.once('SIGTERM', () => handleSignal('SIGTERM'));
+  process.once('SIGINT', () => handleSignal('SIGINT'));
+
+  startServer({
+    lifecycle,
+    onShutdownReady: (s) => {
+      shutdownFn = s;
+      if (signalHandled) {
+        void s()
+          .then((result) => process.exit(result.ok ? 0 : 1))
+          .catch(() => process.exit(1));
+      }
+    }
+  })
+    .then(({ shutdown }) => {
+      shutdownFn = shutdown;
+      if (signalHandled) {
+        void shutdown()
+          .then((result) => process.exit(result.ok ? 0 : 1))
+          .catch(() => process.exit(1));
+      }
     })
     .catch((err: any) => {
       console.error(err?.message || 'FATAL: Gateway failed to start.');

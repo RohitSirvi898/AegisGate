@@ -821,10 +821,10 @@ export async function shutdownQueue(timeoutMs: number = 3_000): Promise<void> {
   clearReconnectTimer();
   clearRetryBackoffTimer();
 
-  const deadline = Date.now() + Math.max(100, timeoutMs);
+  const deadline = Date.now() + Math.max(0, timeoutMs);
 
-  // Attempt to drain already-admitted pending work while the broker remains connected.
-  if (state === 'connected' && !pausedForDrain && pendingQueue.length > 0) {
+  // Attempt to drain already-admitted pending work while the broker remains connected and budget remains.
+  if (Date.now() < deadline && state === 'connected' && !pausedForDrain && pendingQueue.length > 0) {
     await drainBestEffortQueue();
   }
 
@@ -832,7 +832,7 @@ export async function shutdownQueue(timeoutMs: number = 3_000): Promise<void> {
     if (state === 'connected' && !pausedForDrain && pendingQueue.length > 0 && !drainingQueue) {
       await drainBestEffortQueue();
     }
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, deadline - Date.now()))));
   }
 
   state = 'shutting_down';
@@ -864,6 +864,10 @@ export function getPublisherSnapshot(): PublisherSnapshot {
     inFlightBytes,
     dropped: { ...dropped }
   };
+}
+
+export function isQueuePublisherReady(): boolean {
+  return state === 'connected' && activeConn !== null && activeChan !== null && !shuttingDown;
 }
 
 export function getRabbitConnection(): ConnectionLike | null {

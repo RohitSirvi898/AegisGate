@@ -122,6 +122,9 @@ try {
   }
   if (!mongoReady) throw new Error('Disposable MongoDB not ready in 30s');
 
+  if (redisClient.status === 'wait') {
+    await redisClient.connect();
+  }
   if (redisClient.status !== 'ready') {
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('Disposable Redis timeout')), 15_000);

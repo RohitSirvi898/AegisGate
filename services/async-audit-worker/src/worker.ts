@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
 
 import amqplib from 'amqplib';
 import dotenv from 'dotenv';
@@ -391,7 +392,24 @@ export class AuditWorkerRuntime {
   private bridgeConsumerTag: string | null = null;
 
   private generation = 0;
-  private stopping = false;
+  private lifecycleState: 'starting' | 'accepting' | 'draining' | 'stopped' = 'starting';
+  private indexesReady = false;
+  private requireMongoForReadiness = false;
+  private activeBridgeCount = 0;
+  private healthServer: http.Server | null = null;
+  private stopPromise: Promise<{ ok: boolean; drained: boolean; errors: string[] }> | null = null;
+  private get stopping(): boolean {
+    return this.lifecycleState === 'draining' || this.lifecycleState === 'stopped';
+  }
+  private set stopping(val: boolean) {
+    if (val) {
+      if (this.lifecycleState === 'accepting' || this.lifecycleState === 'starting') {
+        this.lifecycleState = 'draining';
+      }
+    } else {
+      this.lifecycleState = 'accepting';
+    }
+  }
   private connecting = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
@@ -427,18 +445,125 @@ export class AuditWorkerRuntime {
     return this.generation;
   }
 
+  public getLifecycleState(): 'starting' | 'accepting' | 'draining' | 'stopped' {
+    return this.lifecycleState;
+  }
+
   public isRunning(): boolean {
-    return !this.stopping && this.conn !== null && this.mainChan !== null;
+    return this.lifecycleState === 'accepting' && this.conn !== null && this.mainChan !== null;
+  }
+
+  public getReadiness(): {
+    ready: boolean;
+    checks: {
+      lifecycle: string;
+      mongo: 'ok' | 'unavailable';
+      indexes: 'ok' | 'unavailable';
+      broker: 'ok' | 'unavailable';
+      mainConsumer: 'ok' | 'unavailable';
+      bridgeConsumer: 'ok' | 'unavailable';
+      confirmChannel: 'ok' | 'unavailable';
+    };
+  } {
+    const mongoOk = !this.requireMongoForReadiness || mongoose.connection.readyState === 1;
+    const indexesOk = !this.requireMongoForReadiness || this.indexesReady;
+    const brokerOk = this.conn !== null;
+    const mainConsumerOk = this.mainChan !== null && this.mainConsumerTag !== null;
+    const bridgeConsumerOk = this.bridgeChan !== null && this.bridgeConsumerTag !== null;
+    const confirmChanOk = this.dlqConfirmChan !== null;
+
+    const ready =
+      this.lifecycleState === 'accepting' &&
+      mongoOk &&
+      indexesOk &&
+      brokerOk &&
+      mainConsumerOk &&
+      bridgeConsumerOk &&
+      confirmChanOk;
+
+    return {
+      ready,
+      checks: {
+        lifecycle: this.lifecycleState,
+        mongo: mongoOk ? 'ok' : 'unavailable',
+        indexes: indexesOk ? 'ok' : 'unavailable',
+        broker: brokerOk ? 'ok' : 'unavailable',
+        mainConsumer: mainConsumerOk ? 'ok' : 'unavailable',
+        bridgeConsumer: bridgeConsumerOk ? 'ok' : 'unavailable',
+        confirmChannel: confirmChanOk ? 'ok' : 'unavailable'
+      }
+    };
+  }
+
+  public isReady(): boolean {
+    return this.getReadiness().ready;
+  }
+
+  public async startHealthServer(port: number = Number(process.env.WORKER_HEALTH_PORT) || 9091): Promise<http.Server> {
+    if (this.healthServer) return this.healthServer;
+    const srv = http.createServer((req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/json');
+      const rawPath = (req.url || '/').split('?')[0];
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('Allow', 'GET, HEAD');
+        res.writeHead(405);
+        res.end(JSON.stringify({ status: 'method_not_allowed' }));
+        return;
+      }
+      if (rawPath === '/livez') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ status: 'alive' }));
+        return;
+      }
+      if (rawPath === '/readyz') {
+        const readiness = this.getReadiness();
+        res.writeHead(readiness.ready ? 200 : 503);
+        res.end(JSON.stringify({ status: readiness.ready ? 'ready' : 'not_ready', checks: readiness.checks }));
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ status: 'not_found' }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(port, '127.0.0.1', () => resolve());
+    });
+    this.healthServer = srv;
+    return srv;
+  }
+
+  public async stopHealthServer(): Promise<void> {
+    if (!this.healthServer) return;
+    const srv = this.healthServer;
+    this.healthServer = null;
+    await new Promise<void>((resolve) => {
+      if (!srv.listening) {
+        resolve();
+        return;
+      }
+      srv.close(() => resolve());
+    });
   }
 
   public async ensureIndexes(): Promise<void> {
     await AuditLogModel.createIndexes();
     await ThreatLogModel.createIndexes();
     await DeadLetterModel.createIndexes();
+    this.indexesReady = true;
   }
 
   public async start(connectMongo: boolean = true): Promise<void> {
-    this.stopping = false;
+    // Task C: stopped is terminal for a runtime instance; never reopen or transition back to accepting.
+    if (this.lifecycleState === 'stopped') {
+      throw new Error('AuditWorkerRuntime is permanently stopped and cannot be restarted.');
+    }
+    if (this.lifecycleState === 'draining') {
+      return;
+    }
+    this.lifecycleState = 'starting';
+    this.requireMongoForReadiness = connectMongo;
+    this.indexesReady = !connectMongo;
 
     if (connectMongo) {
       if (!this.cfg.mongoUri) {
@@ -454,7 +579,15 @@ export class AuditWorkerRuntime {
       await this.ensureIndexes();
     }
 
+    if (this.lifecycleState !== 'starting') {
+      return;
+    }
+
+    this.lifecycleState = 'accepting';
     await this.connectBroker();
+    if (this.lifecycleState !== 'accepting') {
+      await this.closeGeneration(this.generation, false);
+    }
   }
 
   private scheduleReconnect(): void {
@@ -660,7 +793,7 @@ export class AuditWorkerRuntime {
   }
 
   private safeAckSingle(delivery: DeliveryRecord): boolean {
-    if (delivery.acked || delivery.generation !== this.generation) return false;
+    if (delivery.acked || delivery.generation !== this.generation || this.lifecycleState === 'stopped') return false;
     try {
       delivery.channel.ack(delivery.msg, false);
       delivery.acked = true;
@@ -740,7 +873,9 @@ export class AuditWorkerRuntime {
     let lastReason = 'db_write_failed';
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (expectedGen !== this.generation || this.stopping) {
+      // Phase 7B: Allow already-admitted deliveries to finish persisting during 'draining';
+      // abort only if the generation is obsolete or the worker has reached 'stopped'.
+      if (expectedGen !== this.generation || this.lifecycleState === 'stopped') {
         return { ok: false, attempts: attempt - 1, reason: 'generation_obsolete', obsolete: true };
       }
       try {
@@ -941,9 +1076,10 @@ export class AuditWorkerRuntime {
       }
     } finally {
       this.flushing = false;
-      // Guarantee residual underfilled batch arriving during flush is eventually flushed.
-      if (this.batch.length > 0 && !this.stopping) {
-        if (this.batch.length >= this.cfg.batchSize) {
+      // R50: Continue draining residual admitted batches while in 'accepting' OR 'draining'.
+      // Stop only once 'stopped' has been reached.
+      if (this.batch.length > 0 && this.lifecycleState !== 'stopped') {
+        if (this.lifecycleState === 'draining' || this.batch.length >= this.cfg.batchSize) {
           setImmediate(() => {
             void this.flushBatch();
           });
@@ -956,6 +1092,7 @@ export class AuditWorkerRuntime {
 
   public async handleBridgeMessage(msg: amqplib.ConsumeMessage, chan: amqplib.Channel, gen: number): Promise<void> {
     if (this.stopping || gen !== this.generation) return;
+    this.activeBridgeCount += 1;
     const delivery: DeliveryRecord = { msg, channel: chan, generation: gen, acked: false };
     const rawBuf = msg.content;
 
@@ -1027,37 +1164,153 @@ export class AuditWorkerRuntime {
     } catch {
       // DB unavailable: leave unacked, close bridge/connection generation and recover with backoff.
       await this.closeGeneration(gen, true);
+    } finally {
+      this.activeBridgeCount = Math.max(0, this.activeBridgeCount - 1);
     }
   }
 
-  public async stop(drainTimeoutMs: number = 5_000, disconnectMongo: boolean = false): Promise<void> {
-    this.stopping = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.clearBatchTimer();
+  public stop(drainTimeoutMs: number = 5_000, disconnectMongo: boolean = false): Promise<{ ok: boolean; drained: boolean; errors: string[] }> {
+    if (this.stopPromise) return this.stopPromise;
 
-    if (this.mainChan && this.mainConsumerTag) {
-      await this.mainChan.cancel(this.mainConsumerTag).catch(() => {});
-    }
-    if (this.bridgeChan && this.bridgeConsumerTag) {
-      await this.bridgeChan.cancel(this.bridgeConsumerTag).catch(() => {});
-    }
+    this.stopPromise = (async () => {
+      const deadline = Date.now() + Math.max(0, drainTimeoutMs);
+      const remainingMs = () => deadline - Date.now();
+      const errors: string[] = [];
 
-    const deadline = Date.now() + Math.max(100, drainTimeoutMs);
-    if (this.batch.length > 0 && !this.flushing) {
-      void this.flushBatch();
-    }
-    while ((this.flushing || this.batch.length > 0) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
+      const runWithBudget = async (label: string, fn: () => Promise<void>): Promise<void> => {
+        const budget = remainingMs();
+        if (budget <= 0) {
+          errors.push(`${label}:deadline_exceeded`);
+          return;
+        }
+        let timer: NodeJS.Timeout | null = null;
+        try {
+          await Promise.race([
+            fn(),
+            new Promise<void>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`${label}_timeout`)), budget);
+            })
+          ]);
+        } catch (err: any) {
+          errors.push(`${label}:${err?.name || 'Error'}`);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
 
-    await this.closeGeneration(this.generation, false);
+      // 1. Mark readiness unavailable immediately and enter draining state.
+      if (this.lifecycleState !== 'stopped') {
+        this.lifecycleState = 'draining';
+      }
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.clearBatchTimer();
 
-    if (disconnectMongo) {
-      await mongoose.disconnect().catch(() => {});
-    }
+      // 2. Cancel consumers so broker stops pushing new deliveries (bounded by shared deadline).
+      if (this.mainChan && this.mainConsumerTag) {
+        const chan = this.mainChan;
+        const tag = this.mainConsumerTag;
+        this.mainConsumerTag = null;
+        await runWithBudget('cancel_main', () => chan.cancel(tag).then(() => undefined));
+      }
+      if (this.bridgeChan && this.bridgeConsumerTag) {
+        const chan = this.bridgeChan;
+        const tag = this.bridgeConsumerTag;
+        this.bridgeConsumerTag = null;
+        await runWithBudget('cancel_bridge', () => chan.cancel(tag).then(() => undefined));
+      }
+
+      // 3. Drain already-admitted main-queue batch (including residuals arriving mid-flush) and bridge work.
+      if (this.batch.length > 0 && !this.flushing && remainingMs() > 0) {
+        void this.flushBatch();
+      }
+      while ((this.flushing || this.batch.length > 0 || this.activeBridgeCount > 0) && remainingMs() > 0) {
+        if (this.batch.length > 0 && !this.flushing) {
+          void this.flushBatch();
+        }
+        await new Promise((r) => setTimeout(r, Math.min(25, Math.max(1, remainingMs()))));
+      }
+
+      const drained = !this.flushing && this.batch.length === 0 && this.activeBridgeCount === 0;
+      if (!drained) {
+        errors.push('drain_incomplete');
+      }
+
+      // 4. Transition to stopped (terminal), invalidate active generation so zero late ACKs occur,
+      //    and initiate broker/DB/health closure reporting any rejected close operations truthfully.
+      const prevGen = this.generation;
+      this.lifecycleState = 'stopped';
+      this.generation += 1;
+
+      const closeBrokerNow = async () => {
+        const closeErrors: string[] = [];
+        const conn = this.conn;
+        const mainChan = this.mainChan;
+        const bridgeChan = this.bridgeChan;
+        const dlqConfirmChan = this.dlqConfirmChan;
+        this.conn = null;
+        this.mainChan = null;
+        this.bridgeChan = null;
+        this.dlqConfirmChan = null;
+        this.mainConsumerTag = null;
+        this.bridgeConsumerTag = null;
+
+        // Task 2: Initiate all channel and broker connection closures concurrently via allSettled
+        // so a stalled channel close NEVER blocks remaining channel or connection closures.
+        const closeTargets: Array<[string, any]> = [
+          ['mainChan', mainChan],
+          ['bridgeChan', bridgeChan],
+          ['dlqConfirmChan', dlqConfirmChan],
+          ['conn', conn]
+        ];
+        const results = await Promise.allSettled(
+          closeTargets
+            .filter(([, target]) => target && typeof target.close === 'function')
+            .map(async ([name, target]) => {
+              try {
+                await target.close();
+              } catch (err: any) {
+                closeErrors.push(`${name}_close:${err?.name || 'Error'}`);
+              }
+            })
+        );
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            closeErrors.push(`close_rejected:${r.reason?.name || 'Error'}`);
+          }
+        }
+        if (closeErrors.length > 0) {
+          throw new Error(closeErrors.join(','));
+        }
+      };
+
+      // Always initiate closure even if drain deadline expired; bound any waiting to remaining budget.
+      if (remainingMs() <= 0) {
+        errors.push(`close_generation:deadline_exceeded(gen=${prevGen})`);
+        void closeBrokerNow().catch((err: any) => {
+          errors.push(`close_generation:${err?.message || err?.name || 'Error'}`);
+        });
+      } else {
+        await runWithBudget('close_generation', closeBrokerNow);
+      }
+
+      if (disconnectMongo && mongoose.connection.readyState !== 0) {
+        await runWithBudget('mongo_disconnect', () => mongoose.disconnect());
+      }
+
+      if (remainingMs() <= 0) {
+        errors.push('health_close:deadline_exceeded');
+        void this.stopHealthServer().catch(() => {});
+      } else {
+        await runWithBudget('health_close', () => this.stopHealthServer());
+      }
+
+      return { ok: drained && errors.length === 0, drained, errors };
+    })();
+
+    return this.stopPromise;
   }
 }
 
@@ -1066,14 +1319,28 @@ let defaultRuntime: AuditWorkerRuntime | null = null;
 export async function startWorker(): Promise<AuditWorkerRuntime> {
   const runtime = new AuditWorkerRuntime();
   defaultRuntime = runtime;
-  await runtime.start(true);
+  const healthPortRaw = process.env.WORKER_HEALTH_PORT;
+  const healthPort = healthPortRaw ? Number(healthPortRaw) : 9091;
+  if (!Number.isSafeInteger(healthPort) || healthPort < 1 || healthPort > 65535) {
+    throw new Error('FATAL: WORKER_HEALTH_PORT must be an integer between 1 and 65535.');
+  }
+  await runtime.startHealthServer(healthPort);
+  try {
+    await runtime.start(true);
+  } catch (err) {
+    await runtime.stop(500, true).catch(() => {});
+    defaultRuntime = null;
+    throw err;
+  }
   console.log(`AegisGate Async Audit Worker v2 is fully online — connected to MongoDB and RabbitMQ (audit=${AUDIT_QUEUE_V2}, dlq=${DLX_QUEUE_V2}).`);
   return runtime;
 }
 
-export async function stopWorker(): Promise<void> {
+export async function stopWorker(): Promise<{ ok: boolean; drained: boolean; errors: string[] }> {
   if (defaultRuntime) {
-    await defaultRuntime.stop(5_000, true);
+    const rt = defaultRuntime;
     defaultRuntime = null;
+    return rt.stop(5_000, true);
   }
+  return { ok: true, drained: true, errors: [] };
 }

@@ -19,7 +19,8 @@ export type GatewayErrorCode =
   | 'upstream_unavailable'
   | 'upstream_saturated'
   | 'auth_backend_unavailable'
-  | 'upstream_timeout';
+  | 'upstream_timeout'
+  | 'service_unavailable';
 
 export interface GatewayErrorResponse {
   error: GatewayErrorCode;
@@ -46,7 +47,8 @@ export const DEFAULT_STATUS_CODES: Record<GatewayErrorCode, number> = {
   upstream_unavailable: 503,
   upstream_saturated: 503,
   auth_backend_unavailable: 503,
-  upstream_timeout: 504
+  upstream_timeout: 504,
+  service_unavailable: 503
 };
 
 const SAFE_REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;

@@ -302,3 +302,41 @@ cd services/gateway-core && npm run build
 cd services/async-audit-worker && npm run build
 cd services/admin-dashboard && npm run build
 ```
+
+---
+
+## ⚙️ Deployment, Lifecycle & Volume Migration (Phase 7B)
+
+### Health Endpoints & Graceful Shutdown
+- **Gateway (`gateway-core`)**:
+  - `GET /livez` → `200` `{ status: "alive" }` (`Cache-Control: no-store`) while the HTTP listener is responsive.
+  - `GET /readyz` → `200` `{ status: "ready", checks: { mongo, redis, rabbitmq } }` only when initialized, not shutting down, and all three dependencies are healthy; `503` otherwise (`Cache-Control: no-store`).
+  - Reserved before IP jail, rate limits, telemetry, and latency tracking; unsupported methods (`405`) and subpaths (`404`) never fall through to tenant upstreams.
+  - Bounded startup (`STARTUP_TIMEOUT_MS`, default `30000`) and single-deadline idempotent shutdown (`SHUTDOWN_TIMEOUT_MS`, default `10000`, max `60000`, `stop_grace_period: 65s`).
+- **Audit Worker (`async-audit-worker`)**:
+  - Internal-only listener bound to `127.0.0.1:${WORKER_HEALTH_PORT:-9091}` (never published to the host).
+  - `/readyz` requires MongoDB connectivity, created indexes, active broker connection, main consumer, DLQ bridge consumer, and confirm channel.
+  - Explicit `starting` → `accepting` → `draining` → `stopped` lifecycle cancels consumers on `SIGTERM`/`SIGINT`, allows already-admitted persistence to finish within the bounded deadline, and leaves unacked unfinished messages eligible for redelivery (`stop_grace_period: 12s`).
+- **Admin Dashboard (`admin-dashboard`)**:
+  - Runs Nginx as non-root `nginx` user (`uid=101`) on unprivileged port `8080`, mapped to `127.0.0.1:5173` on the host, with `/healthz`.
+  - `VITE_GATEWAY_URL` is a **build-time** public origin baked into the static bundle; changing it requires rebuilding the dashboard image. Never store secrets in `VITE_*` variables. Remote production deployments must use HTTPS.
+
+### Non-Root Containers & Stable RabbitMQ Node Hostname
+- All three application containers run as non-root users (`gateway-core`/`async-audit-worker` as `node` `uid=1000`, `admin-dashboard` as `nginx` `uid=101`) with `no-new-privileges:true` and `cap_drop: [ALL]`.
+- `aegis-queue` defaults to `hostname: ${RABBITMQ_HOSTNAME:-aegis-queue}` in both Compose files so RabbitMQ keeps a stable Erlang node name (`rabbit@aegis-queue`) and durable queues/messages survive container recreation.
+- **Existing RabbitMQ volume compatibility**: Before recreating an older `aegis-queue` container, check its current node identity and mounted volume:
+  ```bash
+  docker exec aegis_queue rabbitmqctl eval 'node().'
+  docker exec aegis_queue hostname
+  docker inspect aegis_queue --format '{{range .Mounts}}{{.Name}} -> {{.Destination}}{{println}}{{end}}'
+  ```
+  If the existing node name is not `rabbit@aegis-queue`, set `RABBITMQ_HOSTNAME=<existing-hostname>` in `.env` **before** recreating so RabbitMQ mounts the existing Mnesia directory cleanly. Always back up definitions (`rabbitmqctl export_definitions`) and `/var/lib/rabbitmq` first; never run `docker compose down -v` on data you want to retain.
+
+### Migrating Anonymous Production Volumes to Named Volumes
+Before adopting the updated `docker-compose.prod.yml` on an existing deployment that may use anonymous volumes:
+1. Identify mounted volumes on the existing containers: `docker inspect aegis_db aegis_cache aegis_queue --format '{{.Name}}: {{range .Mounts}}{{.Name}} -> {{.Destination}}{{println}}{{end}}'`.
+2. Stop application writers (`gateway_core`, `async_audit_worker`) and back up each store:
+   - MongoDB: `mongodump` inside `aegis_db`
+   - Redis: `BGSAVE` and copy `/data/appendonlydir` / `dump.rdb`
+   - RabbitMQ: `rabbitmqctl export_definitions` (and back up `/var/lib/rabbitmq` if preserving queued messages)
+3. **Do not** run `docker compose down -v`. Create/populate the new named volumes (`aegis_prod_mongo_data`, `aegis_prod_redis_data`, `aegis_prod_rabbitmq_data`), start the updated stack, verify `/readyz` on gateway and worker, and retain backups until verified.

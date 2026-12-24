@@ -21,6 +21,7 @@ services:
   aegis-queue:
     image: rabbitmq:3.12-management-alpine
     container_name: aegis-queue
+    hostname: ${RABBITMQ_HOSTNAME:-aegis-queue}
     restart: always
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?RABBITMQ_USER must be set}
@@ -57,6 +58,11 @@ services:
       dockerfile: Dockerfile
     container_name: gateway-core
     restart: always
+    stop_grace_period: 65s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -69,6 +75,14 @@ services:
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:?RABBITMQ_USER must be set}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}@aegis-queue:5672
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set to a strong secret (minimum 32 characters)}
       - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
+      - STARTUP_TIMEOUT_MS=${STARTUP_TIMEOUT_MS:-30000}
+      - SHUTDOWN_TIMEOUT_MS=${SHUTDOWN_TIMEOUT_MS:-10000}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 15s
     depends_on:
       aegis-cache:
         condition: service_healthy
@@ -84,26 +98,52 @@ services:
       dockerfile: Dockerfile
     container_name: async-audit-worker
     restart: always
+    stop_grace_period: 12s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - MONGO_URI=${MONGO_URI:?MONGO_URI must be set}
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:?RABBITMQ_USER must be set}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}@aegis-queue:5672
+      - WORKER_HEALTH_PORT=9091
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9091/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 15s
     depends_on:
       aegis-queue:
         condition: service_healthy
       aegis-db:
         condition: service_healthy
 
-  # 6. Admin Analytics Dashboard UI
+  # 6. Admin Analytics Dashboard UI (non-root Nginx on port 8080)
   admin-dashboard:
     build:
       context: ./services/admin-dashboard
       dockerfile: Dockerfile
+      args:
+        VITE_GATEWAY_URL: ${VITE_GATEWAY_URL:-http://localhost:8080}
     container_name: admin-dashboard
     restart: always
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "127.0.0.1:5173:80"
+      - "127.0.0.1:5173:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
-      - gateway-core
+      gateway-core:
+        condition: service_healthy
 
 volumes:
   aegis_redis_data:

@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 
 import { EyeIcon, GateIcon, LockIcon, MailIcon } from '../components/Icons';
 import { useAuth } from '../context/AuthContext';
-import { login as apiLogin, register as apiRegister } from '../services/api';
+import { gatewayConfigError, login as apiLogin, register as apiRegister } from '../services/api';
 
 export default function AuthScreen() {
   const [isLogin, setIsLogin] = useState(true);
@@ -30,6 +30,11 @@ export default function AuthScreen() {
     e.preventDefault();
     setError(null);
     setPasswordMismatch(false);
+
+    if (gatewayConfigError) {
+      setError(gatewayConfigError);
+      return;
+    }
 
     if (!email.trim() || !password) {
       setError('Please fill in all security fields.');
