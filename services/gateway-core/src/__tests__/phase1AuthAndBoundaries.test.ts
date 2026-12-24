@@ -150,6 +150,7 @@ const makeLeanQuery = <T>(val: T) => {
     select: () => query,
     sort: () => query,
     limit: () => query,
+    maxTimeMS: () => query,
     lean: async () => val,
     then: (resolve: (v: T) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(val).then(resolve, reject)
   };

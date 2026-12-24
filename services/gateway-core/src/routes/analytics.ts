@@ -29,6 +29,26 @@ import {
 const analyticsRouter = Router();
 
 const DLQ_CLAIM_LEASE_MS = 30_000;
+const DEFAULT_ANALYTICS_QUERY_TIMEOUT_MS = 3_000;
+
+export function getAnalyticsQueryTimeoutMs(raw: string | undefined = process.env.ANALYTICS_QUERY_TIMEOUT_MS): number {
+  if (!raw || raw.trim() === '') return DEFAULT_ANALYTICS_QUERY_TIMEOUT_MS;
+  if (!/^\d+$/.test(raw.trim())) return DEFAULT_ANALYTICS_QUERY_TIMEOUT_MS;
+  const parsed = Number(raw.trim());
+  if (!Number.isSafeInteger(parsed) || parsed < 100 || parsed > 30_000) {
+    return DEFAULT_ANALYTICS_QUERY_TIMEOUT_MS;
+  }
+  return parsed;
+}
+
+function isMongoTimeoutError(err: any): boolean {
+  return Boolean(
+    err &&
+    (err.code === 50 ||
+      err.codeName === 'MaxTimeMSExpired' ||
+      /MaxTimeMSExpired|timed out|operation exceeded time limit/i.test(String(err.message || '')))
+  );
+}
 
 const ALLOWED_HTTP_METHODS = new Set([
   'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE', 'CONNECT'
@@ -134,8 +154,9 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
     }
 
     const scopedProjectId = String(project._id);
+    const maxTimeMs = getAnalyticsQueryTimeoutMs();
 
-    // Phase 7A: Single bounded aggregation for independent severity counts (no global latency exposed).
+    // Phase 7A/7C: Single bounded aggregation for independent severity counts (no global latency exposed).
     const [logs, facetRows] = await Promise.all([
       ThreatLogModel.find({ projectId: scopedProjectId })
         .select({
@@ -155,6 +176,7 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
         })
         .sort({ createdAt: -1, _id: -1 })
         .limit(50)
+        .maxTimeMS(maxTimeMs)
         .lean(),
       ThreatLogModel.aggregate([
         { $match: { projectId: scopedProjectId } },
@@ -193,7 +215,7 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
             }
           }
         }
-      ])
+      ], { maxTimeMS: maxTimeMs })
     ]);
 
     const agg = facetRows[0] || {
@@ -212,10 +234,13 @@ analyticsRouter.get('/telemetry', requireAuth, async (req: AuthRequest, res: Res
       logs: logs.map(toSafeThreatDto)
     });
   } catch (error: any) {
-    console.error('❌ Failed to fetch telemetry statistics:', error?.name || 'Error');
-    return res.status(500).json({
-      error: 'Internal Server Error',
-      message: 'Failed to retrieve real-time analytics telemetry data.'
+    const isTimeout = isMongoTimeoutError(error);
+    console.error('❌ Failed to fetch telemetry statistics:', isTimeout ? 'timeout' : (error?.name || 'Error'));
+    return res.status(503).json({
+      error: isTimeout ? 'analytics_timeout' : 'analytics_unavailable',
+      message: isTimeout
+        ? 'Analytics telemetry query timed out.'
+        : 'Analytics backend is temporarily unavailable.'
     });
   }
 });
@@ -492,14 +517,21 @@ analyticsRouter.get('/dlq', requireAuth, async (req: AuthRequest, res: Response)
         rawBody: 1,
         createdAt: 1
       })
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .limit(50)
+      .maxTimeMS(getAnalyticsQueryTimeoutMs())
       .lean();
 
     return res.status(200).json(logs.map(toSafeDlqDto));
   } catch (error: any) {
-    console.error('❌ Failed to fetch DLQ messages:', error?.name || 'Error');
-    return res.status(500).json({ error: 'Internal Server Error', message: 'Failed to retrieve Dead-Letter logs.' });
+    const isTimeout = isMongoTimeoutError(error);
+    console.error('❌ Failed to fetch DLQ messages:', isTimeout ? 'timeout' : (error?.name || 'Error'));
+    return res.status(503).json({
+      error: isTimeout ? 'analytics_timeout' : 'analytics_unavailable',
+      message: isTimeout
+        ? 'Dead-Letter query timed out.'
+        : 'Dead-Letter backend is temporarily unavailable.'
+    });
   }
 });
 

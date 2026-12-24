@@ -319,7 +319,25 @@ cd services/admin-dashboard && npm run build
   - Explicit `starting` → `accepting` → `draining` → `stopped` lifecycle cancels consumers on `SIGTERM`/`SIGINT`, allows already-admitted persistence to finish within the bounded deadline, and leaves unacked unfinished messages eligible for redelivery (`stop_grace_period: 12s`).
 - **Admin Dashboard (`admin-dashboard`)**:
   - Runs Nginx as non-root `nginx` user (`uid=101`) on unprivileged port `8080`, mapped to `127.0.0.1:5173` on the host, with `/healthz`.
-  - `VITE_GATEWAY_URL` is a **build-time** public origin baked into the static bundle; changing it requires rebuilding the dashboard image. Never store secrets in `VITE_*` variables. Remote production deployments must use HTTPS.
+  - `VITE_GATEWAY_URL` is a **build-time** public origin baked into the static bundle (tells the browser where the gateway is); changing it requires rebuilding the dashboard image. Never store secrets in `VITE_*` variables. Remote production deployments must use HTTPS.
+- **Control-Plane CORS (`CORS_ALLOWED_ORIGINS`)**:
+  - Distinct from `VITE_GATEWAY_URL`: `CORS_ALLOWED_ORIGINS` is the gateway's comma-separated allowlist of dashboard browser origins allowed to make credentialed calls. Never use wildcards (`*`), credentials, paths, queries, or fragments; remote production origins must use HTTPS.
+- **Analytics Query Timeout (`ANALYTICS_QUERY_TIMEOUT_MS`)**:
+  - Bounded `maxTimeMS` execution budget (default `3000ms`, range `100..30000`) applied to telemetry and DLQ queries. Timeouts return `503` (`analytics_timeout`) rather than fabricated zero counts.
+
+### Data Retention Assessment & Policy (Phase 7C)
+- Run the read-only assessment tool against an explicitly provided database URI (no `.env` auto-loading, no `--apply` mode):
+  ```bash
+  MONGO_URI="mongodb://..." node scripts/audit-retention.mjs --threat-days=90 [--json]
+  ```
+- Current TTL status: `audit_logs` has an existing 30-day TTL; `threat_logs` and `dead_letters` have **no automatic TTL**.
+- **Constraints**: Do not auto-expire `pending` or `retrying` DLQ records. Do not expire `replayed`/`purged` tombstones without an approved broker replay horizon. Note that uniqueness-based event idempotency depends on retained identity records — the existing 30-day `audit_logs` TTL means very late replay after 30 days can recreate expired audit records. Logical DLQ purge/tombstoning (`status: 'purged'`) is distinct from physical data erasure.
+- **Recommended policy (requires explicit operator approval before enabling)**: keep 30-day `audit_logs` TTL (or extend if replay horizon exceeds 30d), consider 90-day `threat_logs` archival/TTL only after backup approval.
+
+### RabbitMQ 4.x Compatibility & Migration Runbook (Phase 7C)
+- Default Compose image remains `rabbitmq:3.12-management-alpine` until explicit operator approval.
+- Verified compatible candidate: **`rabbitmq:4.4.2-alpine`** (`sha256:7238c0fb55d0f18f338b675113e8d09222a2bf9749cd3bccc74e88a8fae99151`) passed the full **8/8** Phase 5 live integration suite once Test 4's overflow fixture queue used `durable: true` (RabbitMQ 4.x forbids `transient_nonexcl_queues` by default).
+- Migration runbook before any in-place broker upgrade: (1) inspect node identity (`rabbitmqctl eval 'node().'`) and mounted volume, (2) drain publishers and back up definitions (`rabbitmqctl export_definitions`) + `/var/lib/rabbitmq`, (3) verify official feature-flag & transition path at https://www.rabbitmq.com/docs/upgrade and https://www.rabbitmq.com/docs/backup, (4) never attach existing 3.12 volumes directly to 4.x without a verified upgrade path, (5) reconcile message counts and retain rollback backup until verified. Fresh-broker compatibility testing does **not** prove an in-place upgrade is safe.
 
 ### Non-Root Containers & Stable RabbitMQ Node Hostname
 - All three application containers run as non-root users (`gateway-core`/`async-audit-worker` as `node` `uid=1000`, `admin-dashboard` as `nginx` `uid=101`) with `no-new-privileges:true` and `cap_drop: [ALL]`.

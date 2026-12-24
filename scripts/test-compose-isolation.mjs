@@ -84,6 +84,7 @@ fs.writeFileSync(
     `RABBITMQ_USER=${rmqUser}`,
     `RABBITMQ_PASSWORD=${rmqPass}`,
     `VITE_GATEWAY_URL=http://localhost:8080`,
+    `CORS_ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173`,
     `TRUSTED_PROXY_CIDRS=`
   ].join('\n') + '\n',
   'utf8'

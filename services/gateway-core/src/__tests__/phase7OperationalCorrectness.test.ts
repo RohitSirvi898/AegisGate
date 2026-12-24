@@ -301,6 +301,7 @@ try {
       (ThreatLog as any).find = () => ({
         sort() { return this; },
         limit() { return this; },
+        maxTimeMS() { return this; },
         select() { return this; },
         lean: async () => [
           {

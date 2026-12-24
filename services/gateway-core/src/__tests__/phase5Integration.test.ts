@@ -108,12 +108,13 @@ try {
   // Start isolated disposable containers on dynamic loopback ports
   docker(['run', '-d', '--name', mongoContainer, '-p', '127.0.0.1::27017', 'mongo:7.0']);
   docker(['run', '-d', '--name', redisContainer, '-p', '127.0.0.1::6379', 'redis:7.2-alpine', 'redis-server', '--requirepass', redisPass]);
+  const rabbitImage = (process.env.PHASE5_RABBITMQ_IMAGE || 'rabbitmq:3.12-alpine').trim();
   docker([
     'run', '-d', '--name', rabbitContainer,
     '-p', '127.0.0.1::5672',
     '-e', `RABBITMQ_DEFAULT_USER=${rabbitUser}`,
     '-e', `RABBITMQ_DEFAULT_PASS=${rabbitPass}`,
-    'rabbitmq:3.12-alpine'
+    rabbitImage
   ]);
 
   const mongoPort = getHostPort(mongoContainer, 27017);
@@ -284,11 +285,11 @@ try {
   passed += 1;
   console.log('  ✅ 3. Real RabbitMQ mandatory return prevents false confirm success');
 
-  // 4. DLQ small queue overflow reject-publish
+  // 4. DLQ small queue overflow reject-publish (durable so it works on both RabbitMQ 3.12 and 4.4.2)
   const smallQueue = `aegis.p5.overflow.${runId}`;
   await testChan.assertQueue(smallQueue, {
-    durable: false,
-    autoDelete: true,
+    durable: true,
+    autoDelete: false,
     arguments: { 'x-max-length': 1, 'x-overflow': 'reject-publish' }
   });
   const ok1 = await new Promise<boolean>((resolve) => {

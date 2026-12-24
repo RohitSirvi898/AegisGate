@@ -9,7 +9,7 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import mongoose from 'mongoose';
 
-import { validateRuntimeConfig, type RuntimeConfig } from './config/env.js';
+import { parseAndValidateCorsOrigins, validateRuntimeConfig, type RuntimeConfig } from './config/env.js';
 import { initQueue, isQueuePublisherReady, shutdownQueue } from './config/queue.js';
 import { redisClient } from './config/redis.js';
 import { authenticateAndAuthorize } from './middleware/authenticate.js';
@@ -37,18 +37,9 @@ import {
   type SafeLookupOptions
 } from './utils/ssrf.js';
 
-const DEFAULT_CORS_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
-
 export function getAllowedCorsOrigins(): Set<string> {
-  const raw = process.env.CORS_ALLOWED_ORIGINS;
-  if (!raw || raw.trim() === '') {
-    return new Set(DEFAULT_CORS_ORIGINS);
-  }
-  const origins = raw
-    .split(',')
-    .map((o) => o.trim())
-    .filter((o) => o.length > 0 && o !== '*');
-  return new Set(origins.length > 0 ? origins : DEFAULT_CORS_ORIGINS);
+  const isProduction = (process.env.NODE_ENV || 'development').trim().toLowerCase() === 'production';
+  return parseAndValidateCorsOrigins(process.env.CORS_ALLOWED_ORIGINS, isProduction);
 }
 
 export interface DependencyHealthSnapshot {

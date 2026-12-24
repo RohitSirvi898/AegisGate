@@ -13,6 +13,7 @@
     "test:phase4:integration": "tsx src/__tests__/phase4Integration.test.ts",
     "test:phase5:integration": "tsx src/__tests__/phase5Integration.test.ts",
     "test:phase7:integration": "tsx src/__tests__/phase7Integration.test.ts",
+    "test:phase7c:integration": "tsx src/__tests__/phase7cOperationalReadiness.test.ts",
     "lint": "tsc --noEmit"
   },
   "keywords": [],

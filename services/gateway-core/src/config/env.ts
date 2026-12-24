@@ -39,9 +39,82 @@ export interface RuntimeConfig {
   mongoUri: string;
   redisUrl: string;
   rabbitmqUrl: string;
+  corsAllowedOrigins: Set<string>;
   startupTimeoutMs: number;
   shutdownTimeoutMs: number;
   jwt: JwtConfig;
+}
+
+export const DEFAULT_LOCAL_CORS_ORIGINS = [
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://[::1]:5173'
+] as const;
+
+const STRICT_ORIGIN_SYNTAX_REGEX = /^https?:\/\/(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?\/?$/;
+
+export function parseAndValidateCorsOrigins(
+  raw: string | undefined,
+  isProduction: boolean
+): Set<string> {
+  if (raw === undefined || raw.trim() === '') {
+    return new Set(DEFAULT_LOCAL_CORS_ORIGINS);
+  }
+
+  const entries = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (entries.length === 0) {
+    throw new Error('FATAL: CORS_ALLOWED_ORIGINS is empty after parsing.');
+  }
+
+  const result = new Set<string>();
+  for (const entry of entries) {
+    // R54: Validate raw syntax BEFORE URL normalization can discard unwanted components
+    // such as empty '?', '#', '/../', backslashes, or missing '//'.
+    if (
+      entry.includes('*') ||
+      entry.includes('\\') ||
+      entry.includes('?') ||
+      entry.includes('#') ||
+      entry.includes('@') ||
+      entry.includes('..') ||
+      /\s/.test(entry)
+    ) {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS contains disallowed syntax (wildcard, credentials, path, query, fragment, or backslash).');
+    }
+
+    if (!STRICT_ORIGIN_SYNTAX_REGEX.test(entry)) {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS entries must be strict origins only (no path, query, fragment, or malformed authority).');
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS contains an invalid URL.');
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS entries must use http: or https:.');
+    }
+
+    if (parsed.username || parsed.password) {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS entries must not contain embedded credentials.');
+    }
+
+    if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+      throw new Error('FATAL: CORS_ALLOWED_ORIGINS entries must be origins only (no path, query, or fragment).');
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (isProduction && !isLoopback && parsed.protocol !== 'https:') {
+      throw new Error('FATAL: Non-loopback production CORS_ALLOWED_ORIGINS entries must use HTTPS.');
+    }
+
+    result.add(parsed.origin);
+  }
+
+  return result;
 }
 
 function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number, name: string): number {
@@ -107,6 +180,7 @@ export function validateRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Run
   const mongoUri = validateConnectionUrl(env.MONGO_URI, 'MONGO_URI', ['mongodb:', 'mongodb+srv:'], isProduction);
   const redisUrl = validateConnectionUrl(env.REDIS_URL, 'REDIS_URL', ['redis:', 'rediss:'], isProduction);
   const rabbitmqUrl = validateConnectionUrl(env.RABBITMQ_URL, 'RABBITMQ_URL', ['amqp:', 'amqps:'], isProduction);
+  const corsAllowedOrigins = parseAndValidateCorsOrigins(env.CORS_ALLOWED_ORIGINS, isProduction);
 
   return {
     nodeEnv,
@@ -115,6 +189,7 @@ export function validateRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Run
     mongoUri,
     redisUrl,
     rabbitmqUrl,
+    corsAllowedOrigins,
     startupTimeoutMs,
     shutdownTimeoutMs,
     jwt: { secret, issuer, audience, expiresIn }

@@ -52,6 +52,9 @@ ThreatLogSchema.index(
     name: 'uniq_threat_project_event_v2'
   }
 );
-ThreatLogSchema.index({ projectId: 1, createdAt: -1 });
+ThreatLogSchema.index(
+  { projectId: 1, createdAt: -1, _id: -1 },
+  { name: 'idx_threat_project_created_id' }
+);
 
 export const ThreatLogModel = mongoose.model<IThreatLog>('ThreatLog', ThreatLogSchema, 'threat_logs');

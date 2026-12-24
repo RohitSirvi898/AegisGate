@@ -70,6 +70,9 @@ DeadLetterSchema.index(
     name: 'uniq_dead_letter_id_v2'
   }
 );
-DeadLetterSchema.index({ projectId: 1, createdAt: -1 });
+DeadLetterSchema.index(
+  { projectId: 1, createdAt: -1, _id: -1 },
+  { name: 'idx_dlq_project_created_id' }
+);
 
 export const DeadLetterModel = mongoose.model<IDeadLetter>('DeadLetter', DeadLetterSchema, 'dead_letters');
