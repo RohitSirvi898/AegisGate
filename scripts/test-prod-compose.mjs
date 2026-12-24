@@ -191,6 +191,31 @@ try {
     assert.equal(jsRes.status, 200);
     const jsText = await jsRes.text();
     assert.ok(jsText.includes(gwOrigin), `Built dashboard bundle must embed allocated gateway origin ${gwOrigin}`);
+    // Least-privilege secret-leakage checks: never log marker values
+    assert.equal(jsText.includes(jwtSecret), false, 'JWT_SECRET must NEVER appear in dashboard bundle');
+    assert.equal(jsText.includes(mongoPass), false, 'MONGO password must NEVER appear in dashboard bundle');
+    assert.equal(jsText.includes(redisPass), false, 'REDIS_PASSWORD must NEVER appear in dashboard bundle');
+    assert.equal(jsText.includes(rmqPass), false, 'RABBITMQ_PASSWORD must NEVER appear in dashboard bundle');
+
+    // Container env allowlist isolation checks (names & forbidden secret absence only)
+    const workerEnv = docker(['exec', workerCid, 'env']);
+    assert.equal(workerEnv.includes('JWT_SECRET='), false, 'worker must NOT receive JWT_SECRET');
+    assert.equal(workerEnv.includes('REDIS_URL='), false, 'worker must NOT receive REDIS_URL');
+    assert.equal(workerEnv.includes('REDIS_PASSWORD='), false, 'worker must NOT receive REDIS_PASSWORD');
+    assert.equal(workerEnv.includes(jwtSecret), false, 'worker env must NOT contain JWT secret value');
+    assert.equal(workerEnv.includes(redisPass), false, 'worker env must NOT contain Redis secret value');
+
+    const dashEnv = docker(['exec', dashCid, 'env']);
+    for (const forbidden of ['JWT_SECRET=', 'MONGO_URI=', 'REDIS_URL=', 'REDIS_PASSWORD=', 'RABBITMQ_URL=', 'RABBITMQ_PASSWORD=']) {
+      assert.equal(dashEnv.includes(forbidden), false, `dashboard container must NOT receive ${forbidden}`);
+    }
+    for (const secretVal of [jwtSecret, mongoPass, redisPass, rmqPass]) {
+      assert.equal(dashEnv.includes(secretVal), false, 'dashboard container env must NOT contain backend secret values');
+    }
+
+    const gwEnv = docker(['exec', gwCid, 'env']);
+    assert.equal(gwEnv.includes('JWT_ISSUER='), true, 'gateway must receive JWT_ISSUER');
+    assert.equal(gwEnv.includes('JWT_AUDIENCE='), true, 'gateway must receive JWT_AUDIENCE');
 
     const dashHealth = await fetch(`${dashOrigin}/healthz`, { signal: AbortSignal.timeout(3_000) });
     assert.equal(dashHealth.status, 200);

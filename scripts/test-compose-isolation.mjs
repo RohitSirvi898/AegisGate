@@ -248,8 +248,6 @@ try {
     const sentinel = `p7b_persist_${runId}`;
     const cacheCid = getServiceCid('aegis-cache');
     const dbCid = getServiceCid('aegis-db');
-    const rmqCid = getServiceCid('aegis-queue');
-
     // Write sentinel values
     docker(['exec', '-e', `REDISCLI_AUTH=${redisPass}`, cacheCid, 'redis-cli', 'SET', 'p7b:sentinel', sentinel]);
     docker([
@@ -259,16 +257,29 @@ try {
       'aegis_gate_rehearsal',
       '--eval', `db.p7b_persist.insertOne({ key: "sentinel", value: "${sentinel}" })`
     ]);
-    docker(['exec', rmqCid, 'rabbitmqctl', 'eval', `rabbit_amqqueue:declare({resource, <<"/">>, queue, <<"p7b.persist.${runId}">>}, true, false, [], none, <<"${rmqUser}">>).`]);
-    // Publish a persistent message (delivery_mode=2) via rabbitmqadmin so we verify MESSAGE survival too.
-    docker([
-      'exec', rmqCid, 'rabbitmqadmin',
-      '-u', rmqUser, '-p', rmqPass,
-      'publish', 'exchange=amq.default',
-      `routing_key=p7b.persist.${runId}`,
-      `payload=${sentinel}`,
-      'properties={"delivery_mode":2}'
-    ]);
+
+    const workerCid = getServiceCid('async-audit-worker');
+    const persistQueue = `p7b.persist.${runId}`;
+    // Publish a durable persistent message using amqplib inside the disposable worker container
+    // (works on both rabbitmq:3.12-management-alpine and rabbitmq:4.4.2-alpine with no management plugin).
+    const pubScript = `
+      import('amqplib').then(async ({ default: amqplib }) => {
+        const conn = await amqplib.connect(process.env.RABBITMQ_URL);
+        try {
+          const ch = await conn.createConfirmChannel();
+          await ch.assertQueue(${JSON.stringify(persistQueue)}, { durable: true });
+          await new Promise((resolve, reject) => {
+            ch.sendToQueue(${JSON.stringify(persistQueue)}, Buffer.from(${JSON.stringify(sentinel)}), { persistent: true, mandatory: true }, (err) => err ? reject(err) : resolve());
+          });
+          await ch.close();
+          console.log('PUBLISHED_OK');
+        } finally {
+          await conn.close();
+        }
+      }).catch((e) => { console.error(e?.message || e); process.exit(1); });
+    `;
+    const pubOut = docker(['exec', workerCid, 'node', '-e', pubScript], { timeout: 30_000 });
+    assert.ok(pubOut.includes('PUBLISHED_OK'), `RabbitMQ amqplib persistent publish failed: ${pubOut}`);
 
     // Recreate all three dependency containers while preserving named volumes
     docker(['compose', ...composeArgs, 'up', '-d', '--force-recreate', '--wait', '--wait-timeout', '120', 'aegis-cache', 'aegis-queue', 'aegis-db'], { timeout: 180_000 });
@@ -290,13 +301,25 @@ try {
     assert.equal(mongoVal, sentinel, `MongoDB sentinel did not persist (got "${mongoVal}")`);
 
     const rmqQueues = docker(['exec', newRmqCid, 'rabbitmqctl', 'list_queues', 'name', 'durable']);
-    assert.ok(rmqQueues.includes(`p7b.persist.${runId}`), 'Durable RabbitMQ queue did not persist across recreation');
-    const rmqMsg = docker([
-      'exec', newRmqCid, 'rabbitmqadmin',
-      '-u', rmqUser, '-p', rmqPass,
-      'get', `queue=p7b.persist.${runId}`, 'count=1', 'ackmode=ack_requeue_false'
-    ]);
-    assert.ok(rmqMsg.includes(sentinel), 'Persistent RabbitMQ message did not survive container recreation');
+    assert.ok(rmqQueues.includes(persistQueue), 'Durable RabbitMQ queue did not persist across recreation');
+    const getScript = `
+      import('amqplib').then(async ({ default: amqplib }) => {
+        const conn = await amqplib.connect(process.env.RABBITMQ_URL);
+        try {
+          const ch = await conn.createChannel();
+          const msg = await ch.get(${JSON.stringify(persistQueue)}, { noAck: false });
+          if (!msg) throw new Error('no message recovered from durable queue');
+          const payload = msg.content.toString('utf8');
+          ch.ack(msg, false);
+          await ch.close();
+          console.log(payload);
+        } finally {
+          await conn.close();
+        }
+      }).catch((e) => { console.error(e?.message || e); process.exit(1); });
+    `;
+    const rmqMsg = docker(['exec', workerCid, 'node', '-e', getScript], { timeout: 30_000 });
+    assert.equal(rmqMsg.trim(), sentinel, `Persistent RabbitMQ message did not survive container recreation (got "${rmqMsg}")`);
   });
 
   await check('dependency outage flips gateway /readyz to 503 and recovers to 200 automatically', async () => {

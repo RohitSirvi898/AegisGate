@@ -95,66 +95,34 @@ flowchart LR
 
 AegisGate acts as a drop-in reverse proxy in front of your backend services:
 
-### Step 1: Docker Compose Mesh
+### Step 1: Review Compose Topology
 
-```yaml
-version: '3.8'
+Use the maintained repository Compose files directly — do not copy legacy unauthenticated examples or set obsolete `UPSTREAM_TARGET_URL` / `ALLOW_PRIVATE_UPSTREAMS` flags:
 
-services:
-  # Your existing backend (isolated from public internet)
-  my-backend-api:
-    image: my-sample-api:latest
-    expose:
-      - "5000"
-    networks:
-      - aegis_mesh
+- `docker-compose.yml` — local development stack (uses authenticated `redis:7.2-alpine` on `aegis_redis_auth_data_v2`, `rabbitmq:4.4.2-alpine` on `aegis_rabbitmq_44_data_v2`, and `mongo:7.0` with zero published dependency ports).
+- `docker-compose.prod.yml` — production stack (uses `rabbitmq:3.12-management-alpine` until operator approves production 4.x migration, separate `aegis_prod_*` volumes, and explicit `CORS_ALLOWED_ORIGINS` / `VITE_GATEWAY_URL`).
 
-  # AegisGate Edge Proxy
-  aegis-gateway:
-    image: rohitsirvi/aegisgate-core:latest
-    ports:
-      - "8080:8080" # Exposed publicly to clients
-    environment:
-      - PORT=8080
-      - UPSTREAM_TARGET_URL=http://my-backend-api:5000
-      - REDIS_URL=redis://aegis-cache:6379
-      - RABBITMQ_URL=amqp://aegis-queue:5672
-      - MONGO_URI=mongodb+srv://<USER>:<PASS>@cluster.mongodb.net/AegisGate
-      - JWT_SECRET=<STRONG_RANDOM_SECRET_AT_LEAST_32_CHARS>
-      - NODE_ENV=production
-    depends_on:
-      - aegis-cache
-      - aegis-queue
-    networks:
-      - aegis_mesh
+Each service receives only its explicit allowlisted variables from the single root `.env`.
 
-  # Redis Distributed State & Cache
-  aegis-cache:
-    image: redis:7-alpine
-    networks:
-      - aegis_mesh
+### Step 2: Boot Infrastructure (Single Root `.env`)
 
-  # RabbitMQ Broker for Asynchronous Telemetry
-  aegis-queue:
-    image: rabbitmq:3-management-alpine
-    networks:
-      - aegis_mesh
+Copy `.env.example` to one private `.env` file at the **repository root** on each deployment host (restrict file permissions/ownership, e.g. `chmod 600 .env` on Linux/VPS). Do **not** maintain duplicate `.env` files under `services/`, do **not** commit `.env`, and do **not** print `docker compose config` with real secrets.
 
-networks:
-  aegis_mesh:
-    driver: bridge
-```
+Populate strong, unique values for `JWT_SECRET`, `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`, `MONGO_URI`, `REDIS_PASSWORD`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`, `VITE_GATEWAY_URL`, and `CORS_ALLOWED_ORIGINS`. Inside Compose, `REDIS_URL` and `RABBITMQ_URL` are derived automatically from the primary credentials, and each service receives only its explicit allowlisted variables (`gateway-core`: JWT/Mongo/Redis/RabbitMQ/CORS; `async-audit-worker`: Mongo/RabbitMQ only; `admin-dashboard` builder: `VITE_GATEWAY_URL` only).
 
-### Step 2: Boot Infrastructure
-
-Copy `.env.example` to `.env` and populate strong, unique values for `JWT_SECRET`, `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD`, `MONGO_URI`, `REDIS_PASSWORD`, `RABBITMQ_USER`, and `RABBITMQ_PASSWORD` before starting Compose.
+- **`VITE_GATEWAY_URL`** is public **build-time** configuration baked into the dashboard bundle (rebuild `admin-dashboard` after changing it; never put secrets in `VITE_*`). Remote production origins must use HTTPS.
+- **`CORS_ALLOWED_ORIGINS`** is the **runtime** gateway allowlist of dashboard browser origins permitted to call the gateway (no wildcards `*`).
 
 > **Credential Migration for Existing Volumes**: MongoDB and RabbitMQ initialize root/default users only on an **empty** data volume. Do **not** run `docker compose down -v` on data you want to keep. To migrate existing volumes safely: (1) back up MongoDB (`mongodump`) and export RabbitMQ definitions, (2) update/create users inside the running instances (`db.changeUserPassword` / `rabbitmqctl add_user` & `delete_user guest`), (3) set matching credentials in `.env`, and (4) restart the application services. Redis picks up `--requirepass` immediately on restart.
 
 ```bash
-docker compose up -d --build
+# Development (uses fresh authenticated local v2 volumes: aegis_redis_auth_data_v2 & aegis_rabbitmq_44_data_v2 on rabbitmq:4.4.2-alpine; legacy volumes stay retained & detached)
+docker compose --env-file .env -f docker-compose.yml up -d --build
 # Optional localhost-only debugging ports (127.0.0.1 only, never 0.0.0.0):
-# docker compose -f docker-compose.yml -f docker-compose.dev-ports.yml up -d
+# docker compose --env-file .env -f docker-compose.yml -f docker-compose.dev-ports.yml up -d
+
+# Production
+docker compose --env-file .env -f docker-compose.prod.yml up -d --build
 ```
 
 ### Step 3: Route Client Traffic
@@ -335,8 +303,9 @@ cd services/admin-dashboard && npm run build
 - **Recommended policy (requires explicit operator approval before enabling)**: keep 30-day `audit_logs` TTL (or extend if replay horizon exceeds 30d), consider 90-day `threat_logs` archival/TTL only after backup approval.
 
 ### RabbitMQ 4.x Compatibility & Migration Runbook (Phase 7C)
-- Default Compose image remains `rabbitmq:3.12-management-alpine` until explicit operator approval.
-- Verified compatible candidate: **`rabbitmq:4.4.2-alpine`** (`sha256:7238c0fb55d0f18f338b675113e8d09222a2bf9749cd3bccc74e88a8fae99151`) passed the full **8/8** Phase 5 live integration suite once Test 4's overflow fixture queue used `durable: true` (RabbitMQ 4.x forbids `transient_nonexcl_queues` by default).
+- **Local development (`docker-compose.yml`):** Uses a **fresh** `rabbitmq:4.4.2-alpine` (`sha256:7238c0fb55d0f18f338b675113e8d09222a2bf9749cd3bccc74e88a8fae99151`) broker on named volume `aegis_rabbitmq_44_data_v2` with dedicated non-guest credentials and no management plugin/port (legacy 3.12 volume `aegis_rabbitmq_data` stays retained and detached).
+- **Production (`docker-compose.prod.yml`):** Remains on **`rabbitmq:3.12-management-alpine`** until explicit operator approval for production broker migration. The local fresh 4.4.2 cutover is **not** a production migration.
+- Verified compatibility: `rabbitmq:4.4.2-alpine` passed the full **8/8** Phase 5 live integration suite, **11/11** dev Compose isolation rehearsal, and **5/5** disposable prod Compose rehearsal (RabbitMQ 4.x forbids `transient_nonexcl_queues` by default; all v2 application queues are durable).
 - Migration runbook before any in-place broker upgrade: (1) inspect node identity (`rabbitmqctl eval 'node().'`) and mounted volume, (2) drain publishers and back up definitions (`rabbitmqctl export_definitions`) + `/var/lib/rabbitmq`, (3) verify official feature-flag & transition path at https://www.rabbitmq.com/docs/upgrade and https://www.rabbitmq.com/docs/backup, (4) never attach existing 3.12 volumes directly to 4.x without a verified upgrade path, (5) reconcile message counts and retain rollback backup until verified. Fresh-broker compatibility testing does **not** prove an in-place upgrade is safe.
 
 ### Non-Root Containers & Stable RabbitMQ Node Hostname
